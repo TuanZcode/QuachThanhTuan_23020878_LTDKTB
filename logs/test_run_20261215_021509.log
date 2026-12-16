@@ -1,0 +1,71 @@
+============================================================
+ sbpipe Full Test Suite Runner
+============================================================
+Date     : Tue Dec 15 02:15:09 UTC 2026
+Kernel   : Linux sbpipe-vm 7.0.0 #1 SMP PREEMPT Mon Dec 14 11:30:05 UTC 2026 aarch64 GNU/Linux
+CPUs     : 4
+Arch     : aarch64
+Stress   : 65s
+Log file : /root/sbpipe/logs/test_run_20261215_021509.log
+Dmesg    : /root/sbpipe/logs/dmesg_20261215_021509.log
+============================================================
+[INFO] Loading /root/sbpipe/driver/sbpipe.ko (default capacity=4096)...
+[RUN ] TC-13: rmmod rejected while file open, clean unload after close
+[PASS] TC-13: rmmod rejected when open and unloaded cleanly after close
+=== sbpipe C test suite (capacity=4096 bytes, stress=65s) ===
+[RUN ] TC-01: Device nodes /dev/sbpipe0 & /dev/sbpipe1 isolation and capacity
+[PASS] TC-01 (404 ms)
+[RUN ] TC-02: stream_open() -> lseek()/pread()/pwrite() return ESPIPE
+[PASS] TC-02 (3 ms)
+[RUN ] TC-03: read() FIFO ordering, partial drain, and ring-buffer wrap-around
+[PASS] TC-03 (5 ms)
+[RUN ] TC-04: Blocking read() on empty buffer sleeps and wakes on write()
+[PASS] TC-04 (244 ms)
+[RUN ] TC-05: read() on empty buffer with no writers open returns 0 (EOF)
+[PASS] TC-05 (207 ms)
+[RUN ] TC-06: write() with free space stores max possible bytes and returns count
+[PASS] TC-06 (8 ms)
+[RUN ] TC-07: Blocking write() on full buffer sleeps until reader frees space
+[PASS] TC-07 (237 ms)
+[RUN ] TC-08: write() <= 64 bytes is atomic (waits for fit, never interleaves)
+[PASS] TC-08 (653 ms)
+[RUN ] TC-09: O_NONBLOCK read()/write() return EAGAIN when would block
+[PASS] TC-09 (7 ms)
+[RUN ] TC-10: Signal interrupts sleeping read()/write() (-ERESTARTSYS -> EINTR)
+[PASS] TC-10 (365 ms)
+[RUN ] TC-11: Invalid user pointer returns EFAULT and leaves buffer unchanged
+[PASS] TC-11 (32 ms)
+[RUN ] TC-12: poll() readiness across empty, partial, full, blocking, and EOF
+[PASS] TC-12 (351 ms)
+[RUN ] TC-14: 4-writer + 4-reader stress test with self-verifying packets
+  [INFO] Running 4-writer + 4-reader stress test on /dev/sbpipe0 for 65 seconds...
+  [INFO] ... elapsed 15/65 s
+  [INFO] ... elapsed 30/65 s
+  [INFO] ... elapsed 45/65 s
+  [INFO] ... elapsed 60/65 s
+  [INFO] ... elapsed 65/65 s
+  [INFO] Stress summary: written=507761 pkts (16248352 bytes), read=507761 pkts (16248352 bytes)
+[PASS] TC-14 (65279 ms)
+[RUN ] TC-15: Concurrent mixed-size (> 64B) byte-accounting on /dev/sbpipe1
+  [INFO] sbpipe1 mixed-size transfer verified: 12316170 bytes
+[PASS] TC-15 (3036 ms)
+=== Summary: 14/14 passed, 0 failed ===
+[RUN ] CAP-512: Testing custom module parameter capacity=512
+=== sbpipe C test suite (capacity=512 bytes, stress=65s) ===
+[RUN ] TC-01: Device nodes /dev/sbpipe0 & /dev/sbpipe1 isolation and capacity
+[PASS] TC-01 (63 ms)
+=== Summary: 1/1 passed, 0 failed ===
+=== sbpipe C test suite (capacity=512 bytes, stress=65s) ===
+[RUN ] TC-03: read() FIFO ordering, partial drain, and ring-buffer wrap-around
+[PASS] TC-03 (7 ms)
+=== Summary: 1/1 passed, 0 failed ===
+=== sbpipe C test suite (capacity=512 bytes, stress=65s) ===
+[RUN ] TC-08: write() <= 64 bytes is atomic (waits for fit, never interleaves)
+[PASS] TC-08 (684 ms)
+=== Summary: 1/1 passed, 0 failed ===
+[PASS] CAP-512: Custom capacity=512 verified
+[RUN ] TC-16: Checking dmesg for Oops, BUG, WARNING, and kernel debug alerts
+[PASS] TC-16: dmesg clean (no oops, BUG, WARNING, or lock debug alerts)
+============================================================
+ FINAL RESULT: ALL TESTS PASSED (exit 0)
+============================================================
