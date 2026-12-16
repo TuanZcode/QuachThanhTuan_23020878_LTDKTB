@@ -1,8 +1,0 @@
-[  104.918595] SBPIPE_TEST_START_20261215_021509_88
-[  105.327730] sbpipe: loading out-of-tree module taints kernel.
-[  105.351948] sbpipe: loaded (major=510, devices=2, capacity=4096)
-[  109.888054] sbpipe: unloaded cleanly
-[  110.206275] sbpipe: loaded (major=510, devices=2, capacity=4096)
-[  182.806832] sbpipe: unloaded cleanly
-[  182.999266] sbpipe: loaded (major=510, devices=2, capacity=512)
-[  186.011609] sbpipe: unloaded cleanly
