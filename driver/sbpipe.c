@@ -1,11 +1,21 @@
+
 // SPDX-License-Identifier: GPL-2.0
 /*
- * sbpipe.c - Thread-safe / process-safe ring-buffer pipe character drive
+ * sbpipe.c - Thread-safe / process-safe ring-buffer pipe character driver
  *
- * Implements two independent stream pipe devices (/dev/sbpipe0 and /dev/sbpipe1)
- * with per-device mutex protection, separate read/write wait queues, atomic
- * writes up to 64 bytes, O_NONBLOCK support, poll(), stream_open() (ESPIPE on
- * lseek), EOF on last writer close, and clean EFAULT handling.
+ * Implements two independent stream pipe devices:
+ *   /dev/sbpipe0
+ *   /dev/sbpipe1
+ *
+ * Features:
+ *   - Per-device mutex protection
+ *   - Separate read/write wait queues
+ *   - Atomic writes up to 64 bytes
+ *   - O_NONBLOCK support
+ *   - poll() support
+ *   - stream_open() for ESPIPE on lseek()
+ *   - EOF when the last writer closes
+ *   - Clean EFAULT handling
  */
 
 #include <linux/cdev.h>
@@ -24,35 +34,46 @@
 #include <linux/version.h>
 #include <linux/wait.h>
 
+/* Device configuration */
 #define SBPIPE_NUM_DEVS    2
 #define SBPIPE_ATOMIC_MAX  64U
 #define SBPIPE_DEV_NAME    "sbpipe"
 #define SBPIPE_CLASS_NAME  "sbpipe"
 
 static unsigned int capacity = 4096;
-module_param(capacity, uint, 0444);
-MODULE_PARM_DESC(capacity, "Ring buffer capacity in bytes per device (default: 4096)");
 
+module_param(capacity, uint, 0444);
+MODULE_PARM_DESC(capacity,
+                 "Ring buffer capacity in bytes per device (default: 4096)");
+
+/* Per-device data structure */
 struct sbpipe_dev {
 	struct cdev cdev;
 	struct device *device;
+
 	struct mutex lock;
 	wait_queue_head_t read_wq;
 	wait_queue_head_t write_wq;
+
 	u8 *buf;
+
 	size_t capacity;
 	size_t head;
 	size_t tail;
 	size_t count;
+
 	unsigned int readers;
 	unsigned int writers;
 };
 
+/* Global device information */
 static dev_t sbpipe_devt;
 static struct class *sbpipe_class;
 static struct sbpipe_dev sbpipe_devs[SBPIPE_NUM_DEVS];
 
+/* Mutex operations */
 #ifdef SBPIPE_BUG_NOLOCK
+
 static inline int sbpipe_lock_interruptible(struct sbpipe_dev *dev)
 {
 	(void)dev;
@@ -68,7 +89,9 @@ static inline void sbpipe_unlock(struct sbpipe_dev *dev)
 {
 	(void)dev;
 }
+
 #else
+
 static inline int sbpipe_lock_interruptible(struct sbpipe_dev *dev)
 {
 	return mutex_lock_interruptible(&dev->lock);
@@ -83,11 +106,14 @@ static inline void sbpipe_unlock(struct sbpipe_dev *dev)
 {
 	mutex_unlock(&dev->lock);
 }
+
 #endif
 
+/* Open device */
 static int sbpipe_open(struct inode *inode, struct file *filp)
 {
-	struct sbpipe_dev *dev = container_of(inode->i_cdev, struct sbpipe_dev, cdev);
+	struct sbpipe_dev *dev =
+		container_of(inode->i_cdev, struct sbpipe_dev, cdev);
 	int ret;
 
 	ret = stream_open(inode, filp);
@@ -101,13 +127,16 @@ static int sbpipe_open(struct inode *inode, struct file *filp)
 
 	if (filp->f_mode & FMODE_READ)
 		dev->readers++;
+
 	if (filp->f_mode & FMODE_WRITE)
 		WRITE_ONCE(dev->writers, dev->writers + 1);
 
 	sbpipe_unlock(dev);
+
 	return 0;
 }
 
+/* Release device */
 static int sbpipe_release(struct inode *inode, struct file *filp)
 {
 	struct sbpipe_dev *dev = filp->private_data;
@@ -116,16 +145,20 @@ static int sbpipe_release(struct inode *inode, struct file *filp)
 	(void)inode;
 
 	sbpipe_lock(dev);
+
 	if (filp->f_mode & FMODE_READ) {
 		if (dev->readers > 0)
 			dev->readers--;
 	}
+
 	if (filp->f_mode & FMODE_WRITE) {
 		if (dev->writers > 0)
 			WRITE_ONCE(dev->writers, dev->writers - 1);
+
 		if (dev->writers == 0)
 			wake_readers = true;
 	}
+
 	sbpipe_unlock(dev);
 
 	if (wake_readers)
@@ -134,6 +167,7 @@ static int sbpipe_release(struct inode *inode, struct file *filp)
 	return 0;
 }
 
+/* Read data from the ring buffer */
 static ssize_t sbpipe_read(struct file *filp, char __user *ubuf,
 			   size_t len, loff_t *ppos)
 {
@@ -155,13 +189,16 @@ static ssize_t sbpipe_read(struct file *filp, char __user *ubuf,
 			sbpipe_unlock(dev);
 			return 0;
 		}
+
 		if (filp->f_flags & O_NONBLOCK) {
 			sbpipe_unlock(dev);
 			return -EAGAIN;
 		}
+
 #ifndef SBPIPE_BUG_SLEEP_IN_LOCK
 		sbpipe_unlock(dev);
 #endif
+
 		if (wait_event_interruptible(dev->read_wq,
 					     READ_ONCE(dev->count) > 0 ||
 					     READ_ONCE(dev->writers) == 0)) {
@@ -170,6 +207,7 @@ static ssize_t sbpipe_read(struct file *filp, char __user *ubuf,
 #endif
 			return -ERESTARTSYS;
 		}
+
 #ifndef SBPIPE_BUG_SLEEP_IN_LOCK
 		if (sbpipe_lock_interruptible(dev))
 			return -ERESTARTSYS;
@@ -181,14 +219,15 @@ static ssize_t sbpipe_read(struct file *filp, char __user *ubuf,
 	second = to_read - first;
 
 	/*
-	 * Copy to user space before advancing tail/count so that any EFAULT
-	 * leaves the ring buffer completely unchanged.
+	 * Copy data to user space before advancing tail/count.
+	 * An EFAULT therefore leaves the ring buffer unchanged.
 	 */
 	if (copy_to_user(ubuf, dev->buf + dev->tail, first)) {
 		sbpipe_unlock(dev);
 		wake_up_interruptible(&dev->read_wq);
 		return -EFAULT;
 	}
+
 	if (second > 0 && copy_to_user(ubuf + first, dev->buf, second)) {
 		sbpipe_unlock(dev);
 		wake_up_interruptible(&dev->read_wq);
@@ -204,18 +243,22 @@ static ssize_t sbpipe_read(struct file *filp, char __user *ubuf,
 	return (ssize_t)to_read;
 }
 
+/* Write data to the ring buffer */
 static ssize_t sbpipe_write(struct file *filp, const char __user *ubuf,
 			    size_t len, loff_t *ppos)
 {
 	struct sbpipe_dev *dev = filp->private_data;
+
 	u8 stack_buf[SBPIPE_ATOMIC_MAX];
 	u8 *heap_buf = NULL;
 	u8 *kbuf;
+
 	size_t need;
 	size_t free_space;
 	size_t to_write;
 	size_t first;
 	size_t second;
+
 	ssize_t ret;
 
 	(void)ppos;
@@ -231,12 +274,13 @@ static ssize_t sbpipe_write(struct file *filp, const char __user *ubuf,
 		heap_buf = kvmalloc(alloc_sz, GFP_KERNEL);
 		if (!heap_buf)
 			return -ENOMEM;
+
 		kbuf = heap_buf;
 	}
 
 	/*
-	 * Writes of at most 64 bytes (within device capacity) are atomic:
-	 * wait until the entire write fits so bytes never interleave.
+	 * Writes of at most 64 bytes (within device capacity) are atomic.
+	 * Wait until the entire write fits to prevent byte interleaving.
 	 */
 	need = (len <= SBPIPE_ATOMIC_MAX && len <= dev->capacity) ? len : 1;
 
@@ -251,17 +295,21 @@ static ssize_t sbpipe_write(struct file *filp, const char __user *ubuf,
 			ret = -EAGAIN;
 			goto out_free;
 		}
+
 #ifndef SBPIPE_BUG_SLEEP_IN_LOCK
 		sbpipe_unlock(dev);
 #endif
+
 		if (wait_event_interruptible(dev->write_wq,
-					     (dev->capacity - READ_ONCE(dev->count)) >= need)) {
+					     (dev->capacity -
+					      READ_ONCE(dev->count)) >= need)) {
 #ifdef SBPIPE_BUG_SLEEP_IN_LOCK
 			sbpipe_unlock(dev);
 #endif
 			ret = -ERESTARTSYS;
 			goto out_free;
 		}
+
 #ifndef SBPIPE_BUG_SLEEP_IN_LOCK
 		if (sbpipe_lock_interruptible(dev)) {
 			ret = -ERESTARTSYS;
@@ -274,8 +322,8 @@ static ssize_t sbpipe_write(struct file *filp, const char __user *ubuf,
 	to_write = min_t(size_t, len, free_space);
 
 	/*
-	 * Stage into kbuf before modifying dev->buf so EFAULT leaves the
-	 * ring buffer untouched.
+	 * Stage data in kbuf before modifying dev->buf.
+	 * An EFAULT leaves the ring buffer unchanged.
 	 */
 	if (copy_from_user(kbuf, ubuf, to_write)) {
 		sbpipe_unlock(dev);
@@ -287,6 +335,7 @@ static ssize_t sbpipe_write(struct file *filp, const char __user *ubuf,
 	second = to_write - first;
 
 	memcpy(dev->buf + dev->head, kbuf, first);
+
 	if (second > 0)
 		memcpy(dev->buf, kbuf + first, second);
 
@@ -295,6 +344,7 @@ static ssize_t sbpipe_write(struct file *filp, const char __user *ubuf,
 
 	sbpipe_unlock(dev);
 	wake_up_interruptible(&dev->read_wq);
+
 	ret = (ssize_t)to_write;
 
 out_free:
@@ -302,6 +352,7 @@ out_free:
 	return ret;
 }
 
+/* Poll device status */
 static __poll_t sbpipe_poll(struct file *filp, poll_table *wait)
 {
 	struct sbpipe_dev *dev = filp->private_data;
@@ -311,17 +362,22 @@ static __poll_t sbpipe_poll(struct file *filp, poll_table *wait)
 	poll_wait(filp, &dev->write_wq, wait);
 
 	sbpipe_lock(dev);
+
 	if (dev->count > 0)
 		mask |= EPOLLIN | EPOLLRDNORM;
+
 	if ((dev->capacity - dev->count) > 0)
 		mask |= EPOLLOUT | EPOLLWRNORM;
+
 	if (dev->writers == 0 && (filp->f_mode & FMODE_READ))
 		mask |= EPOLLHUP;
+
 	sbpipe_unlock(dev);
 
 	return mask;
 }
 
+/* File operations */
 static const struct file_operations sbpipe_fops = {
 	.owner   = THIS_MODULE,
 	.open    = sbpipe_open,
@@ -329,12 +385,14 @@ static const struct file_operations sbpipe_fops = {
 	.read    = sbpipe_read,
 	.write   = sbpipe_write,
 	.poll    = sbpipe_poll,
+
 	/*
-	 * No .llseek: stream_open() in open() clears FMODE_LSEEK, so lseek()
-	 * returns -ESPIPE. no_llseek was removed in Linux 6.12.
+	 * No .llseek: stream_open() in open() clears FMODE_LSEEK,
+	 * so lseek() returns -ESPIPE. no_llseek was removed in Linux 6.12.
 	 */
 };
 
+/* Initialize driver and create devices */
 static int __init sbpipe_init(void)
 {
 	int ret;
@@ -345,7 +403,8 @@ static int __init sbpipe_init(void)
 		return -EINVAL;
 	}
 
-	ret = alloc_chrdev_region(&sbpipe_devt, 0, SBPIPE_NUM_DEVS, SBPIPE_DEV_NAME);
+	ret = alloc_chrdev_region(&sbpipe_devt, 0,
+				  SBPIPE_NUM_DEVS, SBPIPE_DEV_NAME);
 	if (ret < 0) {
 		pr_err("sbpipe: alloc_chrdev_region failed: %d\n", ret);
 		return ret;
@@ -356,6 +415,7 @@ static int __init sbpipe_init(void)
 #else
 	sbpipe_class = class_create(THIS_MODULE, SBPIPE_CLASS_NAME);
 #endif
+
 	if (IS_ERR(sbpipe_class)) {
 		ret = PTR_ERR(sbpipe_class);
 		pr_err("sbpipe: class_create failed: %d\n", ret);
@@ -364,11 +424,14 @@ static int __init sbpipe_init(void)
 
 	for (i = 0; i < SBPIPE_NUM_DEVS; i++) {
 		struct sbpipe_dev *dev = &sbpipe_devs[i];
-		dev_t devno = MKDEV(MAJOR(sbpipe_devt), MINOR(sbpipe_devt) + i);
+		dev_t devno = MKDEV(MAJOR(sbpipe_devt),
+				    MINOR(sbpipe_devt) + i);
 
 		memset(dev, 0, sizeof(*dev));
+
 		dev->capacity = capacity;
 		dev->buf = kvzalloc(dev->capacity, GFP_KERNEL);
+
 		if (!dev->buf) {
 			ret = -ENOMEM;
 			goto err_cleanup_devs;
@@ -380,44 +443,56 @@ static int __init sbpipe_init(void)
 
 		cdev_init(&dev->cdev, &sbpipe_fops);
 		dev->cdev.owner = THIS_MODULE;
+
 		ret = cdev_add(&dev->cdev, devno, 1);
 		if (ret < 0) {
 			pr_err("sbpipe: cdev_add %d failed: %d\n", i, ret);
+
 			mutex_destroy(&dev->lock);
 			kvfree(dev->buf);
 			dev->buf = NULL;
+
 			goto err_cleanup_devs;
 		}
 
 		dev->device = device_create(sbpipe_class, NULL, devno, NULL,
 					    "%s%d", SBPIPE_DEV_NAME, i);
+
 		if (IS_ERR(dev->device)) {
 			ret = PTR_ERR(dev->device);
-			pr_err("sbpipe: device_create %d failed: %d\n", i, ret);
+			pr_err("sbpipe: device_create %d failed: %d\n",
+			       i, ret);
+
 			dev->device = NULL;
+
 			cdev_del(&dev->cdev);
 			mutex_destroy(&dev->lock);
 			kvfree(dev->buf);
 			dev->buf = NULL;
+
 			goto err_cleanup_devs;
 		}
 	}
 
 	pr_info("sbpipe: loaded (major=%d, devices=%d, capacity=%u)\n",
 		MAJOR(sbpipe_devt), SBPIPE_NUM_DEVS, capacity);
+
 	return 0;
 
 err_cleanup_devs:
 	while (--i >= 0) {
 		struct sbpipe_dev *dev = &sbpipe_devs[i];
-		dev_t devno = MKDEV(MAJOR(sbpipe_devt), MINOR(sbpipe_devt) + i);
+		dev_t devno = MKDEV(MAJOR(sbpipe_devt),
+				    MINOR(sbpipe_devt) + i);
 
 		device_destroy(sbpipe_class, devno);
 		cdev_del(&dev->cdev);
 		mutex_destroy(&dev->lock);
+
 		kvfree(dev->buf);
 		dev->buf = NULL;
 	}
+
 	class_destroy(sbpipe_class);
 
 err_unreg_chrdev:
@@ -425,29 +500,34 @@ err_unreg_chrdev:
 	return ret;
 }
 
+/* Remove devices and release resources */
 static void __exit sbpipe_exit(void)
 {
 	int i;
 
 	for (i = 0; i < SBPIPE_NUM_DEVS; i++) {
 		struct sbpipe_dev *dev = &sbpipe_devs[i];
-		dev_t devno = MKDEV(MAJOR(sbpipe_devt), MINOR(sbpipe_devt) + i);
+		dev_t devno = MKDEV(MAJOR(sbpipe_devt),
+				    MINOR(sbpipe_devt) + i);
 
 		device_destroy(sbpipe_class, devno);
 		cdev_del(&dev->cdev);
 		mutex_destroy(&dev->lock);
+
 		kvfree(dev->buf);
 		dev->buf = NULL;
 	}
 
 	class_destroy(sbpipe_class);
 	unregister_chrdev_region(sbpipe_devt, SBPIPE_NUM_DEVS);
+
 	pr_info("sbpipe: unloaded cleanly\n");
 }
 
+/* Module entry and exit points */
 module_init(sbpipe_init);
 module_exit(sbpipe_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("Student - UET VNU");
-MODULE_DESCRIPTION("Multi-producer multi-consumer pipe character driver (sbpipe)");
+MODULE_AUTHOR("23020878_QuachThanhTuan_UET VNU");
+MODULE_DESCRIPTION("Multi-producer multi-consumer pipe character driver");
