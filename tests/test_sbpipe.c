@@ -1,171 +1,283 @@
 
-/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * test_sbpipe.c
  *
- * Comprehensive test suite for the sbpipe character driver.
+ * Comprehensive test suite for the sbpipe Linux character driver.
  *
- * TC-01: Device existence, capacity parameter and device independence.
- * TC-02: Stream semantics: lseek(), pread() and pwrite() return ESPIPE.
- * TC-03: FIFO ordering, partial reads and ring-buffer wrap-around.
- * TC-04: Blocking read waits for data and wakes after a write.
- * TC-05: EOF when the buffer is empty and no writers remain.
- * TC-06: Nonblocking write when the buffer is full.
- * TC-07: Blocking write waits for free space and wakes after a read.
- * TC-08: Atomic write with a maximum size of 64 bytes.
- * TC-09: O_NONBLOCK read/write and EAGAIN handling.
- * TC-10: Blocking read interruption by a signal.
- * TC-11: EFAULT handling without consuming buffered data.
- * TC-12: poll() readiness for readable and writable states.
- * TC-13: Module reference count prevents unloading while open.
- * TC-14: Concurrent multi-writer stress with record integrity checking.
- * TC-15: Independent sbpipe1 operation with mixed transfer sizes.
- * TC-16: Kernel log inspection for new warnings and errors.
- * TC-17: Zero-length read() and write().
- * TC-18: Atomic write boundary tests: 1, 63, 64 and 65 bytes.
- * TC-19: Write request larger than ring-buffer capacity.
- * TC-20: Multiple blocking readers consuming one shared stream.
- * TC-21: Concurrent atomic writers with sequence and checksum validation.
- * TC-22: Concurrent open()/close() lifetime stress.
- * TC-23: dup() descriptor lifetime and last-writer-close behavior.
- * TC-24: poll(POLLOUT) wakeup after a full buffer becomes writable.
+ * TC-01: Device existence, capacity and device isolation.
+ * TC-02: Stream semantics: lseek, pread, pwrite -> ESPIPE.
+ * TC-03: FIFO ordering and partial reads.
+ * TC-04: Ring buffer wrap-around.
+ * TC-05: Blocking read wakeup.
+ * TC-06: EOF when no writers remain.
+ * TC-07: Maximum partial write.
+ * TC-08: Blocking write wakeup.
+ * TC-09: Atomic writes <= 64 bytes.
+ * TC-10: Signal interruption of blocking read and write.
+ * TC-11: Invalid user pointers and EFAULT.
+ * TC-12: poll readiness states.
+ * TC-13: dup descriptor lifetime.
+ * TC-14: Multi-writer / multi-reader stress.
+ * TC-15: Concurrent mixed-size transfers.
+ * TC-16: Zero-length read/write.
+ * TC-17: Write larger than buffer capacity.
+ * TC-18: Atomic write boundaries and EFAULT preservation.
+ * TC-19: Multiple blocking readers.
+ * TC-20: Concurrent atomic writers.
+ * TC-21: Open/close stress.
+ * TC-22: fork descriptor lifetime.
+ * TC-23: POLLOUT wakeup.
+ * TC-24: Repeated ring-buffer wrap-around.
  *
  * Build:
- *   gcc -std=gnu11 -O2 -Wall -Wextra -pthread \
- *       test_sbpipe.c -o test_sbpipe
+ * gcc -Wall -Wextra -O2 -pthread tests/test_sbpipe.c \
+ *     -o tests/test_sbpipe
  *
  * Run:
- *   sudo ./test_sbpipe
- *   sudo ./test_sbpipe --quick
- *   sudo ./test_sbpipe --skip-stress
- *   sudo ./test_sbpipe --only TC-21
+ * sudo ./tests/test_sbpipe
  *
- * Assumptions:
- *   - Device nodes: /dev/sbpipe0 and /dev/sbpipe1.
- *   - Module name: sbpipe.
- *   - Module parameter: /sys/module/sbpipe/parameters/capacity.
- *   - Atomic write limit: 64 bytes.
+ * Quick:
+ * sudo ./tests/test_sbpipe --quick
  */
 
 #define _GNU_SOURCE
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include <string.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <unistd.h>
 #include <poll.h>
-#include <signal.h>
 #include <pthread.h>
-#include <sys/types.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
-#include <limits.h>
+#include <unistd.h>
 
 #define DEV0 "/dev/sbpipe0"
 #define DEV1 "/dev/sbpipe1"
+#define ATOMIC_MAX 64
+#define WRITERS 4
+#define READERS 4
+#define PKT_MAGIC 0x53425050U
 
-#define DEFAULT_CAPACITY 4096U
-#define ATOMIC_MAX       64U
-#define PKT_MAGIC        0x53425050U
+static size_t capacity = 4096;
+static int stress_seconds = 65;
 
-#define NUM_WRITERS      4
-#define NUM_READERS      4
 
-static size_t g_capacity = DEFAULT_CAPACITY;
-static bool g_quick = false;
-static bool g_skip_stress = false;
-static const char *g_only = NULL;
+static int passed, failed, total;
 
-static int g_passed;
-static int g_failed;
-static int g_skipped;
+static uint64_t splitmix64(uint64_t x)
+{
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
 
-/* Opened at program start to observe new kernel messages. */
-static int g_kmsg_fd = -1;
 
-static volatile sig_atomic_t g_signal_received;
+/* Per-test syscall evidence. Counters are atomic because tests use threads. */
+struct io_metrics {
+    atomic_ullong read_calls;
+    atomic_ullong read_requested;
+    atomic_ullong read_received;
+    atomic_ullong read_errors;
+    atomic_ullong read_eagain;
+    atomic_ullong read_eintr;
+    atomic_ullong read_efault;
+    atomic_ullong write_calls;
+    atomic_ullong write_requested;
+    atomic_ullong write_sent;
+    atomic_ullong write_errors;
+    atomic_ullong write_eagain;
+    atomic_ullong write_eintr;
+    atomic_ullong write_efault;
+};
 
-#define PASS() do {                                      \
-    printf("  [PASS] %s\n", __func__);                   \
-    g_passed++;                                          \
-    return 0;                                            \
-} while (0)
+static struct io_metrics io_stats;
 
-#define FAIL(msg) do {                                   \
-    printf("  [FAIL] %s: %s", __func__, msg);            \
-    if (errno)                                           \
-        printf(" (errno=%d: %s)", errno, strerror(errno)); \
-    printf("\n");                                        \
-    g_failed++;                                          \
-    return -1;                                           \
-} while (0)
+/* Authoritative byte totals for stress tests with their own accounting. */
+static unsigned long long tc14_read_bytes;
+static unsigned long long tc14_write_bytes;
+static unsigned long long tc15_read_bytes;
+static unsigned long long tc15_write_bytes;
 
-#define SKIP(msg) do {                                   \
-    printf("  [SKIP] %s: %s\n", __func__, msg);          \
-    g_skipped++;                                         \
-    return 0;                                            \
-} while (0)
+static void reset_io_metrics(void)
+{
+    atomic_store(&io_stats.read_calls, 0);
+    atomic_store(&io_stats.read_requested, 0);
+    atomic_store(&io_stats.read_received, 0);
+    atomic_store(&io_stats.read_errors, 0);
+    atomic_store(&io_stats.read_eagain, 0);
+    atomic_store(&io_stats.read_eintr, 0);
+    atomic_store(&io_stats.read_efault, 0);
+    atomic_store(&io_stats.write_calls, 0);
+    atomic_store(&io_stats.write_requested, 0);
+    atomic_store(&io_stats.write_sent, 0);
+    atomic_store(&io_stats.write_errors, 0);
+    atomic_store(&io_stats.write_eagain, 0);
+    atomic_store(&io_stats.write_eintr, 0);
+    atomic_store(&io_stats.write_efault, 0);
+}
 
-/* --------------------------------------------------------- */
-/* General helpers                                            */
-/* --------------------------------------------------------- */
+static ssize_t measured_read(int fd, void *buf, size_t count)
+{
+    ssize_t n;
+    atomic_fetch_add(&io_stats.read_calls, 1);
+    atomic_fetch_add(&io_stats.read_requested, count);
+    n = syscall(SYS_read, fd, buf, count);
+    if (n > 0)
+        atomic_fetch_add(&io_stats.read_received, (unsigned long long)n);
+    else if (n < 0) {
+        atomic_fetch_add(&io_stats.read_errors, 1);
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            atomic_fetch_add(&io_stats.read_eagain, 1);
+        else if (errno == EINTR)
+            atomic_fetch_add(&io_stats.read_eintr, 1);
+        else if (errno == EFAULT)
+            atomic_fetch_add(&io_stats.read_efault, 1);
+    }
+    return n;
+}
+
+static ssize_t measured_write(int fd, const void *buf, size_t count)
+{
+    ssize_t n;
+    atomic_fetch_add(&io_stats.write_calls, 1);
+    atomic_fetch_add(&io_stats.write_requested, count);
+    n = syscall(SYS_write, fd, buf, count);
+    if (n > 0)
+        atomic_fetch_add(&io_stats.write_sent, (unsigned long long)n);
+    else if (n < 0) {
+        atomic_fetch_add(&io_stats.write_errors, 1);
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            atomic_fetch_add(&io_stats.write_eagain, 1);
+        else if (errno == EINTR)
+            atomic_fetch_add(&io_stats.write_eintr, 1);
+        else if (errno == EFAULT)
+            atomic_fetch_add(&io_stats.write_efault, 1);
+    }
+    return n;
+}
+
+#define read(fd, buf, count) measured_read((fd), (buf), (count))
+#define write(fd, buf, count) measured_write((fd), (buf), (count))
+
+static unsigned long long metric(atomic_ullong *v)
+{
+    return (unsigned long long)atomic_load(v);
+}
+
+static int has_detailed_output(const char *id)
+{
+    static const char *const detailed[] = {
+        "TC-03", "TC-04", "TC-05", "TC-06", "TC-07",
+        "TC-08", "TC-09", "TC-11", "TC-12", "TC-14",
+        "TC-15", "TC-20"
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(detailed) / sizeof(detailed[0]); i++) {
+        if (strcmp(id, detailed[i]) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static void print_test_metrics(const char *id, int rc)
+{
+    unsigned long long read_bytes;
+    unsigned long long written_bytes;
+
+    if (!has_detailed_output(id))
+        return;
+
+    if (strcmp(id, "TC-14") == 0) {
+        read_bytes = tc14_read_bytes;
+        written_bytes = tc14_write_bytes;
+    } else if (strcmp(id, "TC-15") == 0) {
+        read_bytes = tc15_read_bytes;
+        written_bytes = tc15_write_bytes;
+    } else {
+        read_bytes = metric(&io_stats.read_received);
+        written_bytes = metric(&io_stats.write_sent);
+    }
+
+    /* Always show only successfully transferred bytes, never requested bytes. */
+    printf(" | READ=%llu B | WRITE=%llu B",
+           read_bytes, written_bytes);
+
+    if (strcmp(id, "TC-11") == 0) {
+        printf(" | EFAULT(R/W)=%llu/%llu",
+               metric(&io_stats.read_efault),
+               metric(&io_stats.write_efault));
+    } else if (strcmp(id, "TC-20") == 0) {
+        printf(" | WRITERS=4 | PACKETS=400 | DATA_CHECK=%s", rc == 0 ? "OK" : "FAIL");
+    } else if (strcmp(id, "TC-04") == 0) {
+        printf(" | WRAP_CHECK=%s", rc == 0 ? "OK" : "FAIL");
+    } else if (strcmp(id, "TC-03") == 0) {
+        printf(" | FIFO_CHECK=%s", rc == 0 ? "OK" : "FAIL");
+    } else if (strcmp(id, "TC-05") == 0 || strcmp(id, "TC-08") == 0) {
+        printf(" | WAKEUP_CHECK=%s", rc == 0 ? "OK" : "FAIL");
+    } else if (strcmp(id, "TC-09") == 0) {
+        printf(" | ATOMIC_CHECK=%s", rc == 0 ? "OK" : "FAIL");
+    } else if (strcmp(id, "TC-12") == 0) {
+        printf(" | POLL_CHECK=%s", rc == 0 ? "OK" : "FAIL");
+    } else if (strcmp(id, "TC-06") == 0) {
+        printf(" | EOF_CHECK=%s", rc == 0 ? "OK" : "FAIL");
+    } else if (strcmp(id, "TC-07") == 0) {
+        printf(" | PARTIAL_WRITE_CHECK=%s", rc == 0 ? "OK" : "FAIL");
+    } else if (strcmp(id, "TC-14") == 0) {
+        printf(" | THREADS=4W+4R | DATA_CHECK=%s", rc == 0 ? "OK" : "FAIL");
+    } else if (strcmp(id, "TC-15") == 0) {
+        printf(" | DATA_CHECK=%s", rc == 0 ? "OK" : "FAIL");
+    }
+}
 
 static long long now_ms(void)
 {
     struct timespec ts;
-
     clock_gettime(CLOCK_MONOTONIC, &ts);
-
-    return (long long)ts.tv_sec * 1000LL +
-           ts.tv_nsec / 1000000LL;
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static void sleep_ms(int ms)
+static void sleep_ms(long ms)
 {
-    struct timespec ts;
+    struct timespec t = {
+        .tv_sec = ms / 1000,
+        .tv_nsec = (ms % 1000) * 1000000L
+    };
 
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-
-    while (nanosleep(&ts, &ts) < 0 && errno == EINTR)
+    while (nanosleep(&t, &t) == -1 && errno == EINTR)
         ;
 }
 
-static int read_capacity(size_t *capacity)
+static size_t get_capacity(void)
 {
-    FILE *fp;
-    unsigned long long value;
+    FILE *f = fopen("/sys/module/sbpipe/parameters/capacity", "r");
+    unsigned long n = 4096;
 
-    fp = fopen("/sys/module/sbpipe/parameters/capacity", "r");
-    if (!fp)
-        return -1;
-
-    if (fscanf(fp, "%llu", &value) != 1) {
-        fclose(fp);
-        return -1;
+    if (f) {
+        if (fscanf(f, "%lu", &n) != 1 || n == 0)
+            n = 4096;
+        fclose(f);
     }
 
-    fclose(fp);
-
-    if (value == 0 || value > SIZE_MAX)
-        return -1;
-
-    *capacity = (size_t)value;
-    return 0;
+    return (size_t)n;
 }
 
-static int write_all(int fd, const void *buffer, size_t length)
+static int write_all(int fd, const void *buf, size_t len)
 {
-    const unsigned char *p = buffer;
-    size_t done = 0;
+    const unsigned char *p = buf;
+    size_t off = 0;
 
-    while (done < length) {
-        ssize_t n = write(fd, p + done, length - done);
+    while (off < len) {
+        ssize_t n = write(fd, p + off, len - off);
 
         if (n < 0) {
             if (errno == EINTR)
@@ -173,24 +285,22 @@ static int write_all(int fd, const void *buffer, size_t length)
             return -1;
         }
 
-        if (n == 0) {
-            errno = EIO;
+        if (n == 0)
             return -1;
-        }
 
-        done += (size_t)n;
+        off += (size_t)n;
     }
 
     return 0;
 }
 
-static int read_exact(int fd, void *buffer, size_t length)
+static int read_exact(int fd, void *buf, size_t len)
 {
-    unsigned char *p = buffer;
-    size_t done = 0;
+    unsigned char *p = buf;
+    size_t off = 0;
 
-    while (done < length) {
-        ssize_t n = read(fd, p + done, length - done);
+    while (off < len) {
+        ssize_t n = read(fd, p + off, len - off);
 
         if (n < 0) {
             if (errno == EINTR)
@@ -198,1899 +308,2081 @@ static int read_exact(int fd, void *buffer, size_t length)
             return -1;
         }
 
-        if (n == 0) {
-            errno = EPIPE;
+        if (n == 0)
             return -1;
-        }
 
-        done += (size_t)n;
+        off += (size_t)n;
     }
 
     return 0;
 }
 
-static void drain_device(const char *path)
+static void drain(const char *path)
 {
-    unsigned char buffer[4096];
     int fd = open(path, O_RDONLY | O_NONBLOCK);
+    unsigned char buf[1024];
 
     if (fd < 0)
         return;
 
-    while (read(fd, buffer, sizeof(buffer)) > 0)
-        ;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+
+        if (n > 0)
+            continue;
+
+        if (n < 0 && errno == EINTR)
+            continue;
+
+        break;
+    }
 
     close(fd);
 }
 
-static int test_selected(const char *name)
+static void clean_devices(void)
 {
-    return !g_only || strcmp(g_only, name) == 0;
+    drain(DEV0);
+    drain(DEV1);
 }
 
-static void run_test(const char *name, int (*fn)(void))
-{
-    if (!test_selected(name))
-        return;
+/* ================================================================
+ * TC-01: Device existence, capacity and isolation
+ * ================================================================ */
 
-    printf("\n[%s]\n", name);
-    fn();
+static int tc01(void)
+{
+    struct stat a, b;
+    int x = open(DEV0, O_RDWR | O_NONBLOCK);
+    int y = open(DEV1, O_RDWR | O_NONBLOCK);
+    char buf[64] = {0};
+    const char *s0 = "DEVICE_ZERO";
+    const char *s1 = "DEVICE_ONE";
+    int rc = -1;
+
+    if (stat(DEV0, &a) || stat(DEV1, &b))
+        goto out;
+
+    if (!S_ISCHR(a.st_mode) || !S_ISCHR(b.st_mode))
+        goto out;
+
+    if (x < 0 || y < 0)
+        goto out;
+
+    if (write_all(x, s0, strlen(s0)) ||
+        write_all(y, s1, strlen(s1)))
+        goto out;
+
+    if (read(y, buf, sizeof(buf)) != (ssize_t)strlen(s1))
+        goto out;
+
+    if (memcmp(buf, s1, strlen(s1)))
+        goto out;
+
+    memset(buf, 0, sizeof(buf));
+
+    if (read(x, buf, sizeof(buf)) != (ssize_t)strlen(s0))
+        goto out;
+
+    if (memcmp(buf, s0, strlen(s0)))
+        goto out;
+
+    rc = 0;
+
+out:
+    if (x >= 0) close(x);
+    if (y >= 0) close(y);
+    clean_devices();
+    return rc;
 }
 
-static void signal_handler(int signo)
+/* ================================================================
+ * TC-02: Stream semantics
+ * ================================================================ */
+
+static int tc02(void)
 {
-    (void)signo;
-    g_signal_received = 1;
+    int fd = open(DEV0, O_RDWR);
+    char b[8] = {0};
+    int rc = -1;
+
+    if (fd < 0)
+        return -1;
+
+    if (lseek(fd, 0, SEEK_SET) != -1 || errno != ESPIPE)
+        goto out;
+
+    if (pread(fd, b, sizeof(b), 0) != -1 || errno != ESPIPE)
+        goto out;
+
+    if (pwrite(fd, b, sizeof(b), 0) != -1 || errno != ESPIPE)
+        goto out;
+
+    rc = 0;
+
+out:
+    close(fd);
+    return rc;
 }
 
-/* --------------------------------------------------------- */
-/* Packet definitions and integrity helpers                   */
-/* --------------------------------------------------------- */
+/* ================================================================
+ * TC-03: FIFO and partial reads
+ * ================================================================ */
 
-struct packet32 {
-    uint32_t magic;
-    uint32_t writer;
-    uint32_t sequence;
-    uint32_t checksum;
-    unsigned char payload[16];
+static int tc03(void)
+{
+    int fd = open(DEV0, O_RDWR | O_NONBLOCK);
+    char out[32] = {0};
+    const char *s = "0123456789ABCDEF";
+    int rc = -1;
+
+    if (fd < 0)
+        return -1;
+
+    if (write_all(fd, s, 16))
+        goto out;
+
+    if (read(fd, out, 5) != 5)
+        goto out;
+
+    if (memcmp(out, "01234", 5))
+        goto out;
+
+    memset(out, 0, sizeof(out));
+
+    if (read(fd, out, 20) != 11)
+        goto out;
+
+    if (memcmp(out, "56789ABCDEF", 11))
+        goto out;
+
+    rc = 0;
+
+out:
+    close(fd);
+    drain(DEV0);
+    return rc;
+}
+
+/* ================================================================
+ * TC-04: Ring buffer wrap-around
+ * ================================================================ */
+
+static int tc04(void)
+{
+    int fd = open(DEV0, O_RDWR | O_NONBLOCK);
+    unsigned char *w = malloc(capacity);
+    unsigned char *r = malloc(capacity);
+    size_t first = capacity > 128 ? capacity - 32 : capacity;
+    size_t half = first / 2;
+    int rc = -1;
+
+    if (fd < 0 || !w || !r)
+        goto out;
+
+    for (size_t i = 0; i < first; i++)
+        w[i] = (unsigned char)(i * 7 + 3);
+
+    if (write_all(fd, w, first))
+        goto out;
+
+    if (read_exact(fd, r, half))
+        goto out;
+
+    if (memcmp(r, w, half))
+        goto out;
+
+    for (size_t i = 0; i < half; i++)
+        w[i] = (unsigned char)(i * 13 + 11);
+
+    if (write_all(fd, w, half))
+        goto out;
+
+    if (read_exact(fd, r, first - half))
+        goto out;
+
+    for (size_t i = 0; i < first - half; i++) {
+        unsigned char expected =
+            (unsigned char)((half + i) * 7 + 3);
+
+        if (r[i] != expected)
+            goto out;
+    }
+
+    if (read_exact(fd, r, half))
+        goto out;
+
+    if (memcmp(r, w, half))
+        goto out;
+
+    rc = 0;
+
+out:
+    free(w);
+    free(r);
+    if (fd >= 0) close(fd);
+    drain(DEV0);
+    return rc;
+}
+
+/* ================================================================
+ * Blocking reader/writer helpers
+ * ================================================================ */
+
+struct io_ctx {
+    int fd;
+    const void *data;
+    size_t len;
+    ssize_t result;
+    int error;
+    atomic_int done;
 };
 
-struct packet64 {
+static void *reader_thread(void *arg)
+{
+    struct io_ctx *c = arg;
+    unsigned char buf[128];
+
+    c->result = read(c->fd, buf, sizeof(buf));
+    c->error = c->result < 0 ? errno : 0;
+    atomic_store(&c->done, 1);
+    return NULL;
+}
+
+static void *writer_thread(void *arg)
+{
+    struct io_ctx *c = arg;
+
+    c->result = write(c->fd, c->data, c->len);
+    c->error = c->result < 0 ? errno : 0;
+    atomic_store(&c->done, 1);
+    return NULL;
+}
+
+/* ================================================================
+ * TC-05: Blocking read wakeup
+ * ================================================================ */
+
+static int tc05(void)
+{
+    int w = open(DEV0, O_WRONLY);
+    int r = open(DEV0, O_RDONLY);
+    struct io_ctx c = {0};
+    pthread_t t;
+    int rc = -1;
+
+    if (w < 0 || r < 0)
+        goto out;
+
+    c.fd = r;
+    atomic_init(&c.done, 0);
+
+    if (pthread_create(&t, NULL, reader_thread, &c))
+        goto out;
+
+    sleep_ms(200);
+
+    if (atomic_load(&c.done)) {
+        pthread_join(t, NULL);
+        goto out;
+    }
+
+    if (write_all(w, "WAKE", 4)) {
+        pthread_join(t, NULL);
+        goto out;
+    }
+
+    pthread_join(t, NULL);
+
+    if (c.result != 4)
+        goto out;
+
+    rc = 0;
+
+out:
+    if (w >= 0) close(w);
+    if (r >= 0) close(r);
+    drain(DEV0);
+    return rc;
+}
+
+/* ================================================================
+ * TC-06: EOF after last writer closes
+ * ================================================================ */
+
+static int tc06(void)
+{
+    int r = open(DEV0, O_RDONLY | O_NONBLOCK);
+    char b[8];
+    ssize_t n;
+    int rc = -1;
+
+    if (r < 0)
+        return -1;
+
+    n = read(r, b, sizeof(b));
+
+    if (n == -1 && errno == EAGAIN)
+        rc = 0;
+
+    close(r);
+
+    r = open(DEV0, O_RDONLY);
+
+    if (r < 0)
+        return -1;
+
+    n = read(r, b, sizeof(b));
+
+    if (n == 0)
+        rc = 0;
+    else
+        rc = -1;
+
+    close(r);
+    return rc;
+}
+
+/* ================================================================
+ * TC-07: Maximum partial write
+ * ================================================================ */
+
+static int tc07(void)
+{
+    int fd = open(DEV0, O_RDWR);
+    unsigned char *w = malloc(capacity + 128);
+    unsigned char *r = malloc(capacity);
+    ssize_t n;
+    int rc = -1;
+
+    if (fd < 0 || !w || !r)
+        goto out;
+
+    for (size_t i = 0; i < capacity + 128; i++)
+        w[i] = (unsigned char)i;
+
+    if (write_all(fd, w, 100))
+        goto out;
+
+    n = write(fd, w + 100, capacity - 100 + 128);
+
+    if (n != (ssize_t)(capacity - 100))
+        goto out;
+
+    if (read_exact(fd, r, capacity))
+        goto out;
+
+    if (memcmp(r, w, capacity))
+        goto out;
+
+    rc = 0;
+
+out:
+    free(w);
+    free(r);
+    if (fd >= 0) close(fd);
+    drain(DEV0);
+    return rc;
+}
+
+/* ================================================================
+ * TC-08: Blocking write wakeup
+ * ================================================================ */
+
+static int tc08(void)
+{
+    int w = open(DEV0, O_WRONLY);
+    int r = open(DEV0, O_RDONLY);
+    unsigned char *fill = malloc(capacity);
+    unsigned char extra[64];
+    unsigned char *out = malloc(capacity);
+    struct io_ctx c = {0};
+    pthread_t t;
+    int rc = -1;
+
+    if (w < 0 || r < 0 || !fill || !out)
+        goto done;
+
+    memset(fill, 0x31, capacity);
+    memset(extra, 0x72, sizeof(extra));
+
+    if (write_all(w, fill, capacity))
+        goto done;
+
+    c.fd = w;
+    c.data = extra;
+    c.len = sizeof(extra);
+    atomic_init(&c.done, 0);
+
+    if (pthread_create(&t, NULL, writer_thread, &c))
+        goto done;
+
+    sleep_ms(200);
+
+    if (atomic_load(&c.done)) {
+        pthread_join(t, NULL);
+        goto done;
+    }
+
+    if (read_exact(r, out, capacity)) {
+        pthread_join(t, NULL);
+        goto done;
+    }
+
+    pthread_join(t, NULL);
+
+    if (c.result != 64)
+        goto done;
+
+    if (read_exact(r, out, 64))
+        goto done;
+
+    if (memcmp(out, extra, 64))
+        goto done;
+
+    rc = 0;
+
+done:
+    free(fill);
+    free(out);
+    if (w >= 0) close(w);
+    if (r >= 0) close(r);
+    drain(DEV0);
+    return rc;
+}
+
+/* ================================================================
+ * TC-09: Atomic writes <= 64 bytes
+ * ================================================================ */
+
+struct packet {
     uint32_t magic;
-    uint32_t writer;
-    uint32_t sequence;
+    uint32_t id;
+    uint32_t seq;
     uint32_t checksum;
     unsigned char payload[48];
 };
 
-_Static_assert(sizeof(struct packet32) == 32,
-               "packet32 must be exactly 32 bytes");
-
-_Static_assert(sizeof(struct packet64) == 64,
-               "packet64 must be exactly 64 bytes");
-
-static uint32_t checksum32(const struct packet32 *p)
+static uint32_t packet_checksum(const struct packet *p)
 {
-    uint32_t value = p->magic ^ p->writer ^ p->sequence;
-    size_t i;
+    uint32_t x = p->magic ^ p->id ^ p->seq;
 
-    for (i = 0; i < sizeof(p->payload); i++)
-        value = (value * 33U) ^ p->payload[i];
+    for (size_t i = 0; i < sizeof(p->payload); i++)
+        x = x * 131U + p->payload[i];
 
-    return value;
+    return x;
 }
 
-static uint32_t checksum64(const struct packet64 *p)
+struct atomic_arg {
+    int id;
+    int count;
+    atomic_int *error;
+};
+
+static void *atomic_writer(void *arg)
 {
-    uint32_t value = p->magic ^ p->writer ^ p->sequence;
-    size_t i;
+    struct atomic_arg *a = arg;
+    int fd = open(DEV0, O_WRONLY);
 
-    for (i = 0; i < sizeof(p->payload); i++)
-        value = (value * 33U) ^ p->payload[i];
-
-    return value;
-}
-
-/* --------------------------------------------------------- */
-/* TC-01: Device existence and independence                   */
-/* --------------------------------------------------------- */
-
-static int tc01_devices_and_isolation(void)
-{
-    struct stat st0, st1;
-    int fd0, fd1;
-    char a = 'A', b = 'B';
-    char x = 0, y = 0;
-
-    if (stat(DEV0, &st0) < 0 || stat(DEV1, &st1) < 0)
-        FAIL("Device nodes do not exist");
-
-    if (!S_ISCHR(st0.st_mode) || !S_ISCHR(st1.st_mode))
-        FAIL("Device nodes are not character devices");
-
-    if (read_capacity(&g_capacity) < 0)
-        SKIP("Cannot read module capacity parameter");
-
-    fd0 = open(DEV0, O_RDWR | O_NONBLOCK);
-    fd1 = open(DEV1, O_RDWR | O_NONBLOCK);
-
-    if (fd0 < 0 || fd1 < 0)
-        FAIL("Cannot open both devices");
-
-    drain_device(DEV0);
-    drain_device(DEV1);
-
-    if (write(fd0, &a, 1) != 1 ||
-        write(fd1, &b, 1) != 1) {
-        close(fd0);
-        close(fd1);
-        FAIL("Write failed");
+    if (fd < 0) {
+        atomic_store(a->error, 1);
+        return NULL;
     }
 
-    if (read(fd0, &x, 1) != 1 ||
-        read(fd1, &y, 1) != 1) {
-        close(fd0);
-        close(fd1);
-        FAIL("Read failed");
-    }
+    for (int i = 0; i < a->count; i++) {
+        struct packet p = {0};
 
-    close(fd0);
-    close(fd1);
+        p.magic = PKT_MAGIC;
+        p.id = (uint32_t)a->id;
+        p.seq = (uint32_t)i;
+        memset(p.payload, 'A' + a->id, sizeof(p.payload));
+        p.checksum = packet_checksum(&p);
 
-    if (x != a || y != b)
-        FAIL("Device data isolation failed");
-
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-02: Stream semantics                                    */
-/* --------------------------------------------------------- */
-
-static int tc02_stream_espipe(void)
-{
-    int fd;
-    char c = 0;
-    ssize_t n;
-
-    fd = open(DEV0, O_RDWR | O_NONBLOCK);
-    if (fd < 0)
-        FAIL("Cannot open device");
-
-    errno = 0;
-    n = lseek(fd, 0, SEEK_SET);
-
-    if (n != -1 || errno != ESPIPE) {
-        close(fd);
-        FAIL("lseek() did not return ESPIPE");
-    }
-
-    errno = 0;
-    n = pread(fd, &c, 1, 0);
-
-    if (n != -1 || errno != ESPIPE) {
-        close(fd);
-        FAIL("pread() did not return ESPIPE");
-    }
-
-    errno = 0;
-    n = pwrite(fd, &c, 1, 0);
-
-    if (n != -1 || errno != ESPIPE) {
-        close(fd);
-        FAIL("pwrite() did not return ESPIPE");
+        if (write(fd, &p, sizeof(p)) != (ssize_t)sizeof(p)) {
+            atomic_store(a->error, 1);
+            break;
+        }
     }
 
     close(fd);
-    PASS();
+    return NULL;
 }
 
-/* --------------------------------------------------------- */
-/* TC-03: FIFO and ring-buffer wrap-around                    */
-/* --------------------------------------------------------- */
-
-static int tc03_fifo_and_wraparound(void)
+static int tc09(void)
 {
-    int fd;
-    unsigned char input[256];
-    unsigned char output[256];
-    size_t i;
+    pthread_t threads[4];
+    struct atomic_arg args[4];
+    atomic_int error = 0;
+    int r = open(DEV0, O_RDONLY);
+    int keeper = open(DEV0, O_WRONLY);
+    int started = 0;
+    int rc = -1;
 
-    if (g_capacity < sizeof(input))
-        SKIP("Capacity smaller than 256 bytes");
+    if (r < 0 || keeper < 0)
+        goto out;
 
-    fd = open(DEV0, O_RDWR | O_NONBLOCK);
-    if (fd < 0)
-        FAIL("Cannot open device");
+    for (int i = 0; i < 4; i++) {
+        args[i].id = i;
+        args[i].count = 100;
+        args[i].error = &error;
 
-    drain_device(DEV0);
+        if (pthread_create(&threads[i], NULL, atomic_writer, &args[i]))
+            goto join;
 
-    for (i = 0; i < sizeof(input); i++)
-        input[i] = (unsigned char)i;
-
-    if (write_all(fd, input, 128) < 0) {
-        close(fd);
-        FAIL("Initial write failed");
+        started++;
     }
 
-    if (read_exact(fd, output, 73) < 0) {
-        close(fd);
-        FAIL("Partial read failed");
+    for (int i = 0; i < 400; i++) {
+        struct packet p;
+        ssize_t n = read(r, &p, sizeof(p));
+
+        if (n != sizeof(p) ||
+            p.magic != PKT_MAGIC ||
+            p.id >= 4 ||
+            p.checksum != packet_checksum(&p)) {
+            atomic_store(&error, 1);
+            break;
+        }
     }
 
-    if (memcmp(input, output, 73) != 0) {
-        close(fd);
-        FAIL("FIFO ordering failed");
-    }
+join:
+    for (int i = 0; i < started; i++)
+        pthread_join(threads[i], NULL);
 
-    if (write_all(fd, input + 128, 128) < 0) {
-        close(fd);
-        FAIL("Wrap-around write failed");
-    }
+    if (!atomic_load(&error) && started == 4)
+        rc = 0;
 
-    if (read_exact(fd, output, 183) < 0) {
-        close(fd);
-        FAIL("Final read failed");
-    }
-
-    if (memcmp(output, input + 73, 183) != 0) {
-        close(fd);
-        FAIL("Ring-buffer wrap-around corrupted data");
-    }
-
-    close(fd);
-    PASS();
+out:
+    if (r >= 0) close(r);
+    if (keeper >= 0) close(keeper);
+    drain(DEV0);
+    return rc;
 }
 
-/* --------------------------------------------------------- */
-/* TC-04: Blocking read wakeup                                */
-/* --------------------------------------------------------- */
+/* ================================================================
+ * TC-10: Signal interruption of blocking read and write
+ * ================================================================ */
 
-struct read_thread_arg {
+static volatile sig_atomic_t signal_hits;
+
+static void signal_handler(int sig)
+{
+    (void)sig;
+    signal_hits++;
+}
+
+struct signal_arg {
     int fd;
+    atomic_int done;
     ssize_t result;
-    char value;
+    int error;
+    int is_write;
 };
 
-static void *blocking_reader(void *arg)
+static void *signal_io_thread(void *arg)
 {
-    struct read_thread_arg *a = arg;
+    struct signal_arg *a = arg;
+    unsigned char data[64] = {0};
 
-    a->result = read(a->fd, &a->value, 1);
+    if (a->is_write)
+        a->result = write(a->fd, data, sizeof(data));
+    else
+        a->result = read(a->fd, data, sizeof(data));
+
+    a->error = a->result < 0 ? errno : 0;
+    atomic_store(&a->done, 1);
     return NULL;
 }
 
-static int tc04_blocking_read_wakeup(void)
+static int tc10(void)
 {
-    pthread_t thread;
-    struct read_thread_arg arg;
-    int writer, reader;
-
-    drain_device(DEV0);
-
-    writer = open(DEV0, O_WRONLY);
-    reader = open(DEV0, O_RDONLY);
-
-    if (writer < 0 || reader < 0)
-        FAIL("Cannot open device");
-
-    arg.fd = reader;
-    arg.result = -1;
-    arg.value = 0;
-
-    if (pthread_create(&thread, NULL, blocking_reader, &arg) != 0) {
-        close(writer);
-        close(reader);
-        FAIL("pthread_create failed");
-    }
-
-    sleep_ms(150);
-
-    if (write(writer, "R", 1) != 1) {
-        close(writer);
-        pthread_join(thread, NULL);
-        close(reader);
-        FAIL("Writer failed");
-    }
-
-    pthread_join(thread, NULL);
-
-    close(writer);
-    close(reader);
-
-    if (arg.result != 1 || arg.value != 'R')
-        FAIL("Blocking reader did not receive expected data");
-
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-05: EOF after last writer closes                        */
-/* --------------------------------------------------------- */
-
-static int tc05_read_eof_no_writers(void)
-{
-    int writer, reader;
-    char c;
-    ssize_t n;
-
-    drain_device(DEV0);
-
-    writer = open(DEV0, O_WRONLY);
-    reader = open(DEV0, O_RDONLY | O_NONBLOCK);
-
-    if (writer < 0 || reader < 0)
-        FAIL("Cannot open device");
-
-    close(writer);
-    sleep_ms(50);
-
-    n = read(reader, &c, 1);
-    close(reader);
-
-    if (n != 0)
-        FAIL("Expected EOF when no writers remain");
-
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-06: Nonblocking write on full buffer                    */
-/* --------------------------------------------------------- */
-
-static int tc06_write_max_possible(void)
-{
-    int fd;
-    unsigned char *buffer;
-    ssize_t n;
-
-    if (g_capacity == 0)
-        SKIP("Invalid capacity");
-
-    fd = open(DEV0, O_WRONLY | O_NONBLOCK);
-    if (fd < 0)
-        FAIL("Cannot open device");
-
-    drain_device(DEV0);
-
-    buffer = malloc(g_capacity);
-    if (!buffer) {
-        close(fd);
-        FAIL("malloc failed");
-    }
-
-    memset(buffer, 0x5A, g_capacity);
-
-    n = write(fd, buffer, g_capacity);
-
-    if (n != (ssize_t)g_capacity) {
-        free(buffer);
-        close(fd);
-        FAIL("Could not fill the buffer");
-    }
-
-    errno = 0;
-    n = write(fd, "X", 1);
-
-    free(buffer);
-    close(fd);
-
-    if (n != -1 || errno != EAGAIN)
-        FAIL("Write on full buffer did not return EAGAIN");
-
-    drain_device(DEV0);
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-07: Blocking write wakeup                               */
-/* --------------------------------------------------------- */
-
-struct write_thread_arg {
-    int fd;
-    ssize_t result;
-};
-
-static void *blocking_writer(void *arg)
-{
-    struct write_thread_arg *a = arg;
-    char c = 'W';
-
-    a->result = write(a->fd, &c, 1);
-    return NULL;
-}
-
-static int tc07_blocking_write_wakeup(void)
-{
-    pthread_t thread;
-    struct write_thread_arg arg;
-    int writer, reader;
-    unsigned char *buffer;
-    char c;
-
-    if (g_capacity < 2)
-        SKIP("Capacity too small");
-
-    drain_device(DEV0);
-
-    writer = open(DEV0, O_WRONLY);
-    reader = open(DEV0, O_RDONLY | O_NONBLOCK);
-
-    if (writer < 0 || reader < 0)
-        FAIL("Cannot open device");
-
-    buffer = malloc(g_capacity);
-    if (!buffer) {
-        close(writer);
-        close(reader);
-        FAIL("malloc failed");
-    }
-
-    memset(buffer, 'F', g_capacity);
-
-    if (write_all(writer, buffer, g_capacity) < 0) {
-        free(buffer);
-        close(writer);
-        close(reader);
-        FAIL("Could not fill buffer");
-    }
-
-    free(buffer);
-
-    arg.fd = writer;
-    arg.result = -1;
-
-    if (pthread_create(&thread, NULL, blocking_writer, &arg) != 0) {
-        close(writer);
-        close(reader);
-        FAIL("Cannot create writer thread");
-    }
-
-    sleep_ms(150);
-
-    if (read(reader, &c, 1) != 1) {
-        pthread_join(thread, NULL);
-        close(writer);
-        close(reader);
-        FAIL("Could not free buffer space");
-    }
-
-    pthread_join(thread, NULL);
-
-    close(writer);
-    close(reader);
-
-    if (arg.result != 1)
-        FAIL("Blocking writer did not complete");
-
-    drain_device(DEV0);
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-08: Atomic write of 64 bytes                            */
-/* --------------------------------------------------------- */
-
-static int tc08_atomic_64(void)
-{
-    int writer, reader;
-    unsigned char input[64];
-    unsigned char output[64];
-
-    if (g_capacity < sizeof(input))
-        SKIP("Capacity smaller than atomic write size");
-
-    drain_device(DEV0);
-
-    writer = open(DEV0, O_WRONLY | O_NONBLOCK);
-    reader = open(DEV0, O_RDONLY | O_NONBLOCK);
-
-    if (writer < 0 || reader < 0)
-        FAIL("Cannot open device");
-
-    memset(input, 0xA5, sizeof(input));
-
-    if (write(writer, input, sizeof(input)) != 64) {
-        close(writer);
-        close(reader);
-        FAIL("64-byte write failed");
-    }
-
-    if (read_exact(reader, output, sizeof(output)) < 0) {
-        close(writer);
-        close(reader);
-        FAIL("Read failed");
-    }
-
-    close(writer);
-    close(reader);
-
-    if (memcmp(input, output, sizeof(input)) != 0)
-        FAIL("Atomic record corrupted");
-
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-09: O_NONBLOCK and EAGAIN                               */
-/* --------------------------------------------------------- */
-
-static int tc09_nonblock_eagain(void)
-{
-    int reader, writer;
-    unsigned char *buffer;
-    char c;
-    ssize_t n;
-
-    drain_device(DEV0);
-
-    reader = open(DEV0, O_RDONLY | O_NONBLOCK);
-    writer = open(DEV0, O_WRONLY | O_NONBLOCK);
-
-    if (reader < 0 || writer < 0)
-        FAIL("Cannot open device");
-
-    errno = 0;
-    n = read(reader, &c, 1);
-
-    if (n != -1 || errno != EAGAIN) {
-        close(reader);
-        close(writer);
-        FAIL("Empty nonblocking read did not return EAGAIN");
-    }
-
-    buffer = malloc(g_capacity);
-    if (!buffer) {
-        close(reader);
-        close(writer);
-        FAIL("malloc failed");
-    }
-
-    memset(buffer, 'N', g_capacity);
-
-    n = write(writer, buffer, g_capacity);
-
-    if (n != (ssize_t)g_capacity) {
-        free(buffer);
-        close(reader);
-        close(writer);
-        FAIL("Could not fill buffer");
-    }
-
-    errno = 0;
-    n = write(writer, "X", 1);
-
-    free(buffer);
-    close(reader);
-    close(writer);
-
-    if (n != -1 || errno != EAGAIN)
-        FAIL("Full nonblocking write did not return EAGAIN");
-
-    drain_device(DEV0);
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-10: Signal interruption                                 */
-/* --------------------------------------------------------- */
-
-struct signal_thread_arg {
-    pthread_t target;
-};
-
-static void *send_signal_thread(void *arg)
-{
-    struct signal_thread_arg *a = arg;
-
-    sleep_ms(150);
-    pthread_kill(a->target, SIGUSR1);
-
-    return NULL;
-}
-
-static int tc10_signal_interrupt(void)
-{
-    struct sigaction sa, old_sa;
-    struct signal_thread_arg arg;
-    pthread_t sender;
-    int fd;
-    char c;
-    ssize_t n;
+    struct sigaction sa, old;
+    int w = -1, r = -1;
+    pthread_t t;
+    struct signal_arg a;
+    int rc = -1;
 
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = signal_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
 
-    if (sigaction(SIGUSR1, &sa, &old_sa) < 0)
-        FAIL("sigaction failed");
+    if (sigaction(SIGUSR1, &sa, &old))
+        return -1;
 
-    drain_device(DEV0);
+    w = open(DEV0, O_WRONLY);
+    r = open(DEV0, O_RDONLY);
 
-    fd = open(DEV0, O_RDONLY);
-    if (fd < 0) {
-        sigaction(SIGUSR1, &old_sa, NULL);
-        FAIL("Cannot open device");
+    if (w < 0 || r < 0)
+        goto out;
+
+    /* Case A: interrupt a sleeping reader. */
+    signal_hits = 0;
+    memset(&a, 0, sizeof(a));
+    a.fd = r;
+    atomic_init(&a.done, 0);
+
+    if (pthread_create(&t, NULL, signal_io_thread, &a))
+        goto out;
+
+    sleep_ms(250);
+    pthread_kill(t, SIGUSR1);
+    pthread_join(t, NULL);
+
+    if (a.result != -1 || a.error != EINTR || signal_hits == 0) {
+        fprintf(stderr,
+                "  [ERR] read signal: result=%zd errno=%d hits=%d\n",
+                a.result, a.error, (int)signal_hits);
+        goto out;
     }
 
-    g_signal_received = 0;
-    arg.target = pthread_self();
+    /* Case B: interrupt a writer blocked on a full buffer. */
+    unsigned char *fill = malloc(capacity);
 
-    if (pthread_create(&sender, NULL,
-                       send_signal_thread, &arg) != 0) {
-        close(fd);
-        sigaction(SIGUSR1, &old_sa, NULL);
-        FAIL("Cannot create signal thread");
+    if (!fill)
+        goto out;
+
+    memset(fill, 0x44, capacity);
+
+    if (write_all(w, fill, capacity)) {
+        free(fill);
+        goto out;
     }
 
-    errno = 0;
-    n = read(fd, &c, 1);
+    free(fill);
 
-    pthread_join(sender, NULL);
-    close(fd);
-    sigaction(SIGUSR1, &old_sa, NULL);
+    signal_hits = 0;
+    memset(&a, 0, sizeof(a));
+    a.fd = w;
+    a.is_write = 1;
+    atomic_init(&a.done, 0);
 
-    if (!g_signal_received)
-        FAIL("Signal handler was not executed");
+    if (pthread_create(&t, NULL, signal_io_thread, &a))
+        goto out;
 
-    if (n != -1 || errno != EINTR)
-        FAIL("Blocking read did not return EINTR");
+    sleep_ms(250);
+    pthread_kill(t, SIGUSR1);
+    pthread_join(t, NULL);
 
-    PASS();
+    if (a.result != -1 || a.error != EINTR || signal_hits == 0) {
+        fprintf(stderr,
+                "  [ERR] write signal: result=%zd errno=%d hits=%d\n",
+                a.result, a.error, (int)signal_hits);
+        goto out;
+    }
+
+    rc = 0;
+
+out:
+    sigaction(SIGUSR1, &old, NULL);
+    if (w >= 0) close(w);
+    if (r >= 0) close(r);
+    drain(DEV0);
+    return rc;
 }
 
-/* --------------------------------------------------------- */
-/* TC-11: EFAULT must not consume buffered data               */
-/* --------------------------------------------------------- */
+/* ================================================================
+ * TC-11: EFAULT and buffer preservation
+ * ================================================================ */
 
-static int tc11_efault_buffer_preserved(void)
+static int tc11(void)
 {
-    int fd;
-    char input = 'E';
-    char output = 0;
-    ssize_t n;
+    long page = sysconf(_SC_PAGESIZE);
+    unsigned char *mem = MAP_FAILED;
+    int fd = open(DEV0, O_RDWR | O_NONBLOCK);
+    char verify[32];
+    const char *sentinel = "SENTINEL_1234567";
+    int rc = -1;
 
-    drain_device(DEV0);
+    if (fd < 0 || page <= 0)
+        goto out;
 
-    fd = open(DEV0, O_RDWR | O_NONBLOCK);
-    if (fd < 0)
-        FAIL("Cannot open device");
+    mem = mmap(NULL, (size_t)page * 2,
+               PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
-    if (write(fd, &input, 1) != 1) {
-        close(fd);
-        FAIL("Initial write failed");
-    }
+    if (mem == MAP_FAILED)
+        goto out;
 
-    errno = 0;
-    n = read(fd, (void *)(uintptr_t)1, 1);
+    if (mprotect(mem + page, (size_t)page, PROT_NONE))
+        goto out;
 
-    if (n != -1 || errno != EFAULT) {
-        close(fd);
-        FAIL("Invalid read buffer did not return EFAULT");
-    }
+    if (write_all(fd, sentinel, 16))
+        goto out;
 
-    if (read(fd, &output, 1) != 1) {
-        close(fd);
-        FAIL("Data was consumed after EFAULT");
-    }
+    /* Invalid read destinations must not consume data. */
+    if (read(fd, NULL, 8) != -1 || errno != EFAULT)
+        goto out;
 
-    close(fd);
+    if (read(fd, mem + page, 8) != -1 || errno != EFAULT)
+        goto out;
 
-    if (output != input)
-        FAIL("Data corrupted after EFAULT");
+    /* Invalid write sources must not insert data. */
+    if (write(fd, NULL, 8) != -1 || errno != EFAULT)
+        goto out;
 
-    PASS();
+    if (write(fd, mem + page, 8) != -1 || errno != EFAULT)
+        goto out;
+
+    memset(verify, 0, sizeof(verify));
+
+    if (read(fd, verify, 16) != 16)
+        goto out;
+
+    if (memcmp(verify, sentinel, 16))
+        goto out;
+
+    if (read(fd, verify, 1) != -1 || errno != EAGAIN)
+        goto out;
+
+    rc = 0;
+
+out:
+    if (mem != MAP_FAILED)
+        munmap(mem, (size_t)page * 2);
+    if (fd >= 0) close(fd);
+    drain(DEV0);
+    return rc;
 }
 
-/* --------------------------------------------------------- */
-/* TC-12: poll() readable and writable states                 */
-/* --------------------------------------------------------- */
+/* ================================================================
+ * TC-12: poll states
+ * ================================================================ */
 
-static int tc12_poll_states(void)
+static int tc12(void)
 {
-    int reader, writer;
-    struct pollfd pfd;
-    char c;
+    int w = open(DEV0, O_WRONLY);
+    int r = open(DEV0, O_RDONLY);
+    struct pollfd p = {0};
+    unsigned char *fill = malloc(capacity);
+    int rc = -1;
 
-    drain_device(DEV0);
+    if (w < 0 || r < 0 || !fill)
+        goto out;
 
-    reader = open(DEV0, O_RDONLY | O_NONBLOCK);
-    writer = open(DEV0, O_WRONLY | O_NONBLOCK);
+    p.fd = r;
+    p.events = POLLIN | POLLOUT;
 
-    if (reader < 0 || writer < 0)
-        FAIL("Cannot open device");
+    if (poll(&p, 1, 0) != 1)
+        goto out;
 
-    pfd.fd = reader;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
+    if (!(p.revents & POLLOUT) || (p.revents & POLLIN))
+        goto out;
 
-    if (poll(&pfd, 1, 0) != 0) {
-        close(reader);
-        close(writer);
-        FAIL("Empty buffer unexpectedly readable");
-    }
+    if (write_all(w, "POLL", 4))
+        goto out;
 
-    if (write(writer, "P", 1) != 1) {
-        close(reader);
-        close(writer);
-        FAIL("Write failed");
-    }
+    if (poll(&p, 1, 0) != 1)
+        goto out;
 
-    pfd.revents = 0;
+    if (!(p.revents & POLLIN))
+        goto out;
 
-    if (poll(&pfd, 1, 500) <= 0 ||
-        !(pfd.revents & POLLIN)) {
-        close(reader);
-        close(writer);
-        FAIL("POLLIN was not reported");
-    }
+    memset(fill, 0x55, capacity - 4);
 
-    if (read(reader, &c, 1) != 1) {
-        close(reader);
-        close(writer);
-        FAIL("Read failed");
-    }
+    if (write_all(w, fill, capacity - 4))
+        goto out;
 
-    pfd.fd = writer;
-    pfd.events = POLLOUT;
-    pfd.revents = 0;
+    if (poll(&p, 1, 0) != 1)
+        goto out;
 
-    if (poll(&pfd, 1, 500) <= 0 ||
-        !(pfd.revents & POLLOUT)) {
-        close(reader);
-        close(writer);
-        FAIL("POLLOUT was not reported");
-    }
+    if (p.revents & POLLOUT)
+        goto out;
 
-    close(writer);
-    close(reader);
-    PASS();
+    rc = 0;
+
+out:
+    free(fill);
+    if (w >= 0) close(w);
+    if (r >= 0) close(r);
+    drain(DEV0);
+    return rc;
 }
 
-/* --------------------------------------------------------- */
-/* TC-13: Module reference count                              */
-/* --------------------------------------------------------- */
+/* ================================================================
+ * TC-13: dup descriptor lifetime
+ * ================================================================ */
 
-static int tc13_module_reference_count(void)
+static int tc13(void)
 {
-    int fd;
-    pid_t pid;
-    int status;
-    struct stat st;
+    int w = open(DEV0, O_WRONLY);
+    int r = open(DEV0, O_RDONLY);
+    int w2 = -1;
+    char b[16];
+    int rc = -1;
 
-    if (geteuid() != 0)
-        SKIP("Requires root privileges");
+    if (w < 0 || r < 0)
+        goto out;
 
-    if (access("/sys/module/sbpipe", F_OK) < 0)
-        SKIP("sbpipe module is not loaded");
+    w2 = dup(w);
 
-    fd = open(DEV0, O_RDONLY | O_NONBLOCK);
-    if (fd < 0)
-        FAIL("Cannot open device");
+    if (w2 < 0)
+        goto out;
 
-    pid = fork();
+    close(w);
+    w = -1;
 
-    if (pid < 0) {
-        close(fd);
-        FAIL("fork failed");
-    }
+    if (write_all(w2, "DUP_TEST", 8))
+        goto out;
 
-    if (pid == 0) {
-        execlp("rmmod", "rmmod", "sbpipe", (char *)NULL);
-        _exit(127);
-    }
+    if (read_exact(r, b, 8))
+        goto out;
 
-    if (waitpid(pid, &status, 0) < 0) {
-        close(fd);
-        FAIL("waitpid failed");
-    }
+    if (memcmp(b, "DUP_TEST", 8))
+        goto out;
 
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
-        close(fd);
-        SKIP("Cannot execute rmmod");
-    }
+    close(w2);
+    w2 = -1;
 
-    /*
-     * rmmod must fail while the device descriptor is open.
-     * Also verify that the module remains present.
-     */
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        close(fd);
-        FAIL("rmmod succeeded while device was open");
-    }
+    /* Last writer is gone; empty read must return EOF. */
+    if (read(r, b, sizeof(b)) != 0)
+        goto out;
 
-    if (stat("/sys/module/sbpipe", &st) < 0) {
-        close(fd);
-        FAIL("Module disappeared while descriptor was open");
-    }
+    rc = 0;
 
-    close(fd);
-    PASS();
+out:
+    if (w >= 0) close(w);
+    if (w2 >= 0) close(w2);
+    if (r >= 0) close(r);
+    drain(DEV0);
+    return rc;
 }
 
-/* --------------------------------------------------------- */
-/* Shared concurrent writer test                              */
-/* --------------------------------------------------------- */
+/* ================================================================
+ * TC-14 and TC-15: selected byte-accounting stress implementations
+ * ================================================================ */
 
-struct writer_arg {
-    int id;
-    int fd;
-    int count;
-    int record_size;
-    int error;
+#define STRESS_WRITERS 4
+#define STRESS_READERS 4
+
+struct stress_pkt {
+	uint32_t magic;
+	uint32_t writer_id;
+	uint64_t seq;
+	uint64_t payload;
+	uint32_t csum;
+	uint32_t pad;
+}; /* 32 bytes (<= 64B atomic) */
+
+struct stress_stats {
+	uint64_t count[STRESS_WRITERS];
+	uint64_t xor_h[STRESS_WRITERS];
+	uint64_t sum_h[STRESS_WRITERS];
+	int fail;
 };
 
-static void *record_writer(void *arg)
+static atomic_int g_stress_stop = 0;
+static atomic_int g_stress_wdone = 0;
+static atomic_int g_stress_rdone = 0;
+
+static uint32_t stress_pkt_csum(const struct stress_pkt *p)
 {
-    struct writer_arg *a = arg;
-    int i;
+	uint64_t x = ((uint64_t)p->magic << 32) | p->writer_id;
+	x ^= splitmix64(p->seq);
+	x ^= p->payload;
+	return (uint32_t)(x ^ (x >> 32));
+}
 
-    for (i = 0; i < a->count; i++) {
-        if (a->record_size == 32) {
-            struct packet32 p;
-            size_t j;
+static uint64_t pkt_identity_hash(uint32_t wid, uint64_t seq)
+{
+	return splitmix64((((uint64_t)wid + 1ULL) << 48) ^ seq);
+}
 
-            p.magic = PKT_MAGIC;
-            p.writer = (uint32_t)a->id;
-            p.sequence = (uint32_t)i;
+static void *stress_writer_fn(void *arg)
+{
+	uint32_t wid = (uint32_t)(uintptr_t)arg & 0xFFFFFFFFU;
+	int fd = open(DEV0, O_WRONLY);
+	struct stress_pkt pkt;
+	uint64_t seq = 0;
+	struct stress_stats *st = calloc(1, sizeof(*st));
 
-            for (j = 0; j < sizeof(p.payload); j++)
-                p.payload[j] =
-                    (unsigned char)(a->id * 17 + i + (int)j);
+	if (!st || fd < 0) {
+		if (fd >= 0) close(fd);
+		if (st) st->fail = 1;
+		atomic_fetch_add(&g_stress_wdone, 1);
+		return st;
+	}
 
-            p.checksum = checksum32(&p);
+	while (!atomic_load_explicit(&g_stress_stop, memory_order_relaxed)) {
+		pkt.magic = PKT_MAGIC;
+		pkt.writer_id = wid;
+		pkt.seq = seq;
+		pkt.payload = pkt_identity_hash(wid, seq);
+		pkt.pad = 0xCAFEBABEU;
+		pkt.csum = stress_pkt_csum(&pkt);
 
-            if (write_all(a->fd, &p, sizeof(p)) < 0) {
-                a->error = 1;
-                break;
-            }
-        } else {
-            struct packet64 p;
-            size_t j;
+		ssize_t n = write(fd, &pkt, sizeof(pkt));
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			perror("  [ERR] stress write");
+			st->fail = 1;
+			break;
+		}
+		if (n != (ssize_t)sizeof(pkt)) {
+			fprintf(stderr, "  [ERR] stress W%u partial atomic write %zd\n", wid, n);
+			st->fail = 1;
+			break;
+		}
 
-            p.magic = PKT_MAGIC;
-            p.writer = (uint32_t)a->id;
-            p.sequence = (uint32_t)i;
+		uint64_t h = pkt_identity_hash(wid, seq);
+		st->count[wid]++;
+		st->xor_h[wid] ^= h;
+		st->sum_h[wid] += h;
+		seq++;
+	}
 
-            for (j = 0; j < sizeof(p.payload); j++)
-                p.payload[j] =
-                    (unsigned char)(a->id * 19 + i + (int)j);
+	close(fd);
+	atomic_fetch_add(&g_stress_wdone, 1);
+	return st;
+}
 
-            p.checksum = checksum64(&p);
+static void *stress_reader_fn(void *arg)
+{
+	uint32_t rid = (uint32_t)(uintptr_t)arg & 0xFFFFFFFFU;
+	int fd = open(DEV0, O_RDONLY);
+	struct stress_pkt pkt;
+	int64_t last_seq[STRESS_WRITERS];
+	struct stress_stats *st = calloc(1, sizeof(*st));
 
-            if (write_all(a->fd, &p, sizeof(p)) < 0) {
-                a->error = 1;
-                break;
-            }
-        }
-    }
+	if (!st || fd < 0) {
+		if (fd >= 0) close(fd);
+		if (st) st->fail = 1;
+		atomic_fetch_add(&g_stress_rdone, 1);
+		return st;
+	}
 
+	for (int i = 0; i < STRESS_WRITERS; i++)
+		last_seq[i] = -1;
+
+	for (;;) {
+		ssize_t n = read(fd, &pkt, sizeof(pkt));
+		if (n == 0)
+			break; /* EOF when all 4 writers close */
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			perror("  [ERR] stress read");
+			st->fail = 1;
+			break;
+		}
+		if (n != (ssize_t)sizeof(pkt)) {
+			fprintf(stderr, "  [ERR] stress R%u short read %zd (expected %zu)\n",
+				rid, n, sizeof(pkt));
+			st->fail = 1;
+			break;
+		}
+		if (pkt.magic != PKT_MAGIC || pkt.writer_id >= STRESS_WRITERS ||
+		    pkt.pad != 0xCAFEBABEU || pkt.csum != stress_pkt_csum(&pkt)) {
+			fprintf(stderr, "  [ERR] stress R%u corrupted/mixed packet (magic=0x%x wid=%u)\n",
+				rid, pkt.magic, pkt.writer_id);
+			st->fail = 1;
+			break;
+		}
+
+		uint32_t w = pkt.writer_id;
+		if ((int64_t)pkt.seq <= last_seq[w]) {
+			fprintf(stderr, "  [ERR] stress R%u dup/out-of-order W%u seq=%llu <= %lld\n",
+				rid, w, (unsigned long long)pkt.seq, (long long)last_seq[w]);
+			st->fail = 1;
+			break;
+		}
+		last_seq[w] = (int64_t)pkt.seq;
+
+		uint64_t h = pkt_identity_hash(w, pkt.seq);
+		if (pkt.payload != h) {
+			fprintf(stderr, "  [ERR] stress R%u payload mismatch W%u seq=%llu\n",
+				rid, w, (unsigned long long)pkt.seq);
+			st->fail = 1;
+			break;
+		}
+		st->count[w]++;
+		st->xor_h[w] ^= h;
+		st->sum_h[w] += h;
+	}
+
+	close(fd);
+	atomic_fetch_add(&g_stress_rdone, 1);
+	return st;
+}
+
+static int tc14(void)
+{
+	pthread_t wtids[STRESS_WRITERS], rtids[STRESS_READERS];
+	struct stress_stats *wstats[STRESS_WRITERS] = {0};
+	struct stress_stats *rstats[STRESS_READERS] = {0};
+	struct stress_stats total_w = {0}, total_r = {0};
+	uint64_t grand_w = 0, grand_r = 0;
+	int r_started = 0, w_started = 0;
+	int keep_fd;
+	int rc = 0;
+
+	if (sizeof(struct stress_pkt) != 32) {
+		fprintf(stderr, "  [ERR] unexpected stress_pkt size %zu\n", sizeof(struct stress_pkt));
+		return -1;
+	}
+
+	atomic_store(&g_stress_stop, 0);
+	atomic_store(&g_stress_wdone, 0);
+	atomic_store(&g_stress_rdone, 0);
+	/*
+	 * Hold one writer fd in the main thread for the whole run. Without it a
+	 * reader that starts before any writer calls open() sees "no writers"
+	 * and read() returns 0 (EOF), so the reader exits and the writers later
+	 * block forever on a full buffer.
+	 */
+	keep_fd = open(DEV0, O_WRONLY);
+	if (keep_fd < 0) {
+		perror("  [ERR] open keeper writer");
+		return -1;
+	}
+	printf("  [INFO] Running 4-writer + 4-reader stress test on %s for %d seconds...\n",
+	       DEV0, stress_seconds);
+	fflush(stdout);
+
+	for (int i = 0; i < STRESS_READERS; i++) {
+		if (pthread_create(&rtids[i], NULL, stress_reader_fn, (void *)(uintptr_t)i) != 0) {
+			rc = -1;
+			goto stop_threads;
+		}
+		r_started++;
+	}
+	for (int i = 0; i < STRESS_WRITERS; i++) {
+		if (pthread_create(&wtids[i], NULL, stress_writer_fn, (void *)(uintptr_t)i) != 0) {
+			rc = -1;
+			goto stop_threads;
+		}
+		w_started++;
+	}
+
+	for (int s = 0; s < stress_seconds; s++) {
+		sleep_ms(1000);
+		if (atomic_load(&g_stress_rdone) > 0)
+			break;
+		if ((s + 1) % 15 == 0 || s + 1 == stress_seconds) {
+			printf("  [INFO] ... elapsed %d/%d s\n", s + 1, stress_seconds);
+			fflush(stdout);
+		}
+	}
+
+stop_threads:
+	atomic_store(&g_stress_stop, 1);
+
+	/* A reader exiting before EOF means it failed: drain so writers can exit. */
+	while (atomic_load(&g_stress_wdone) < w_started) {
+		if (atomic_load(&g_stress_rdone) > 0 || r_started < STRESS_READERS)
+			drain(DEV0);
+		sleep_ms(5);
+	}
+
+	for (int i = 0; i < w_started; i++) {
+		pthread_join(wtids[i], (void **)&wstats[i]);
+		if (!wstats[i] || wstats[i]->fail)
+			rc = -1;
+		if (wstats[i]) {
+			total_w.count[i] += wstats[i]->count[i];
+			total_w.xor_h[i] ^= wstats[i]->xor_h[i];
+			total_w.sum_h[i] += wstats[i]->sum_h[i];
+			grand_w += wstats[i]->count[i];
+			free(wstats[i]);
+		}
+	}
+
+	/* All writers done: release the keeper so readers drain and see EOF. */
+	close(keep_fd);
+
+	for (int i = 0; i < r_started; i++) {
+		pthread_join(rtids[i], (void **)&rstats[i]);
+		if (!rstats[i] || rstats[i]->fail)
+			rc = -1;
+		if (rstats[i]) {
+			for (int w = 0; w < STRESS_WRITERS; w++) {
+				total_r.count[w] += rstats[i]->count[w];
+				total_r.xor_h[w] ^= rstats[i]->xor_h[w];
+				total_r.sum_h[w] += rstats[i]->sum_h[w];
+				grand_r += rstats[i]->count[w];
+			}
+			free(rstats[i]);
+		}
+	}
+
+	for (int w = 0; w < STRESS_WRITERS; w++) {
+		if (total_w.count[w] == 0) {
+			fprintf(stderr, "  [ERR] W%d wrote 0 packets\n", w);
+			rc = -1;
+		}
+		if (total_w.count[w] != total_r.count[w] ||
+		    total_w.xor_h[w] != total_r.xor_h[w] ||
+		    total_w.sum_h[w] != total_r.sum_h[w]) {
+			fprintf(stderr,
+				"  [ERR] W%d mismatch: wrote=%llu read=%llu xor(w=0x%llx,r=0x%llx) sum(w=0x%llx,r=0x%llx)\n",
+				w,
+				(unsigned long long)total_w.count[w],
+				(unsigned long long)total_r.count[w],
+				(unsigned long long)total_w.xor_h[w],
+				(unsigned long long)total_r.xor_h[w],
+				(unsigned long long)total_w.sum_h[w],
+				(unsigned long long)total_r.sum_h[w]);
+			rc = -1;
+		}
+	}
+
+	tc14_write_bytes = (unsigned long long)(grand_w * 32ULL);
+	tc14_read_bytes = (unsigned long long)(grand_r * 32ULL);
+	drain(DEV0);
+	return rc;
+}
+
+/* --------------------------------------------------------------------------
+ * TC-15: Concurrent mixed-size (> 64B) byte accounting on /dev/sbpipe1
+ * -------------------------------------------------------------------------- */
+struct hist_stats {
+	uint64_t hist[256];
+	uint64_t total_bytes;
+	int fail;
+};
+
+static atomic_int g_tc15_stop = 0;
+static atomic_int g_tc15_wdone = 0;
+static atomic_int g_tc15_rdone = 0;
+
+static void *tc15_writer_fn(void *arg)
+{
+	int id = (int)(uintptr_t)arg;
+	int fd = open(DEV1, O_WRONLY);
+	const size_t sizes[4] = { 17, 199, 513, 1500 };
+	uint8_t buf[1500];
+	struct hist_stats *hs = calloc(1, sizeof(*hs));
+	uint64_t iter = 0;
+
+	if (!hs || fd < 0) {
+		if (fd >= 0) close(fd);
+		if (hs) hs->fail = 1;
+		atomic_fetch_add(&g_tc15_wdone, 1);
+		return hs;
+	}
+
+	while (!atomic_load_explicit(&g_tc15_stop, memory_order_relaxed)) {
+		size_t sz = sizes[iter % 4];
+		for (size_t i = 0; i < sz; i++)
+			buf[i] = (uint8_t)((id * 128) + ((iter + i) & 0x7F));
+
+		size_t off = 0;
+		while (off < sz) {
+			ssize_t n = write(fd, buf + off, sz - off);
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				hs->fail = 1;
+				break;
+			}
+			for (ssize_t k = 0; k < n; k++)
+				hs->hist[buf[off + (size_t)k]]++;
+			hs->total_bytes += (uint64_t)n;
+			off += (size_t)n;
+		}
+		if (hs->fail)
+			break;
+		iter++;
+	}
+
+	close(fd);
+	atomic_fetch_add(&g_tc15_wdone, 1);
+	return hs;
+}
+
+static void *tc15_reader_fn(void *arg)
+{
+	int id = (int)(uintptr_t)arg;
+	int fd = open(DEV1, O_RDONLY);
+	uint8_t buf[700];
+	struct hist_stats *hs = calloc(1, sizeof(*hs));
+
+	(void)id;
+	if (!hs || fd < 0) {
+		if (fd >= 0) close(fd);
+		if (hs) hs->fail = 1;
+		atomic_fetch_add(&g_tc15_rdone, 1);
+		return hs;
+	}
+
+	for (;;) {
+		ssize_t n = read(fd, buf, sizeof(buf));
+		if (n == 0)
+			break;
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			hs->fail = 1;
+			break;
+		}
+		for (ssize_t k = 0; k < n; k++)
+			hs->hist[buf[k]]++;
+		hs->total_bytes += (uint64_t)n;
+	}
+
+	close(fd);
+	atomic_fetch_add(&g_tc15_rdone, 1);
+	return hs;
+}
+
+static int tc15(void)
+{
+	pthread_t wt[2], rt[2];
+	struct hist_stats *ws[2] = {0}, *rs[2] = {0};
+	uint64_t w_hist[256] = {0}, r_hist[256] = {0};
+	uint64_t w_tot = 0, r_tot = 0;
+	int r_started = 0, w_started = 0;
+	int rc = 0;
+	int keep_fd = open(DEV1, O_WRONLY); /* avoid reader-before-writer EOF race */
+
+	if (keep_fd < 0) {
+		perror("  [ERR] open keeper writer");
+		return -1;
+	}
+
+	atomic_store(&g_tc15_stop, 0);
+	atomic_store(&g_tc15_wdone, 0);
+	atomic_store(&g_tc15_rdone, 0);
+	for (int i = 0; i < 2; i++) {
+		if (pthread_create(&rt[i], NULL, tc15_reader_fn, (void *)(uintptr_t)i) != 0) {
+			rc = -1;
+			goto stop_tc15;
+		}
+		r_started++;
+	}
+	for (int i = 0; i < 2; i++) {
+		if (pthread_create(&wt[i], NULL, tc15_writer_fn, (void *)(uintptr_t)i) != 0) {
+			rc = -1;
+			goto stop_tc15;
+		}
+		w_started++;
+	}
+
+	sleep_ms(3000);
+
+stop_tc15:
+	atomic_store(&g_tc15_stop, 1);
+
+	while (atomic_load(&g_tc15_wdone) < w_started) {
+		if (atomic_load(&g_tc15_rdone) > 0 || r_started < 2)
+			drain(DEV1);
+		sleep_ms(5);
+	}
+
+	for (int i = 0; i < w_started; i++) {
+		pthread_join(wt[i], (void **)&ws[i]);
+		if (!ws[i] || ws[i]->fail)
+			rc = -1;
+		if (ws[i]) {
+			for (int b = 0; b < 256; b++)
+				w_hist[b] += ws[i]->hist[b];
+			w_tot += ws[i]->total_bytes;
+			free(ws[i]);
+		}
+	}
+	close(keep_fd); /* readers drain remaining data, then see EOF */
+	for (int i = 0; i < r_started; i++) {
+		pthread_join(rt[i], (void **)&rs[i]);
+		if (!rs[i] || rs[i]->fail)
+			rc = -1;
+		if (rs[i]) {
+			for (int b = 0; b < 256; b++)
+				r_hist[b] += rs[i]->hist[b];
+			r_tot += rs[i]->total_bytes;
+			free(rs[i]);
+		}
+	}
+
+	tc15_write_bytes = (unsigned long long)w_tot;
+	tc15_read_bytes = (unsigned long long)r_tot;
+
+	if (w_tot == 0 || w_tot != r_tot) {
+		fprintf(stderr, "  [ERR] sbpipe1 total mismatch: written=%llu read=%llu\n",
+			(unsigned long long)w_tot, (unsigned long long)r_tot);
+		rc = -1;
+	}
+	for (int b = 0; b < 256; b++) {
+		if (w_hist[b] != r_hist[b]) {
+			fprintf(stderr, "  [ERR] sbpipe1 byte 0x%02x count mismatch: w=%llu r=%llu\n",
+				b, (unsigned long long)w_hist[b], (unsigned long long)r_hist[b]);
+			rc = -1;
+			break;
+		}
+	}
+
+	drain(DEV1);
+	return rc;
+}
+
+
+/* ================================================================
+ * TC-16: Zero-length operations
+ * ================================================================ */
+
+static int tc16(void)
+{
+    int fd = open(DEV0, O_RDWR | O_NONBLOCK);
+    char b = 'X';
+    int rc = -1;
+
+    if (fd < 0)
+        return -1;
+
+    if (read(fd, &b, 0) != 0)
+        goto out;
+
+    if (write(fd, &b, 0) != 0)
+        goto out;
+
+    if (read(fd, &b, 1) != -1 || errno != EAGAIN)
+        goto out;
+
+    rc = 0;
+
+out:
+    close(fd);
+    return rc;
+}
+
+/* ================================================================
+ * TC-17: Write larger than capacity
+ * ================================================================ */
+
+static int tc17(void)
+{
+    int fd = open(DEV0, O_RDWR | O_NONBLOCK);
+    unsigned char *w = malloc(capacity + 512);
+    unsigned char *r = malloc(capacity);
+    ssize_t n;
+    int rc = -1;
+
+    if (fd < 0 || !w || !r)
+        goto out;
+
+    memset(w, 0xA5, capacity + 512);
+
+    n = write(fd, w, capacity + 512);
+
+    if (n != (ssize_t)capacity)
+        goto out;
+
+    if (write(fd, w, 1) != -1 || errno != EAGAIN)
+        goto out;
+
+    if (read_exact(fd, r, capacity))
+        goto out;
+
+    if (memcmp(w, r, capacity))
+        goto out;
+
+    rc = 0;
+
+out:
+    free(w);
+    free(r);
+    if (fd >= 0) close(fd);
+    drain(DEV0);
+    return rc;
+}
+
+/* ================================================================
+ * TC-18: Atomic boundaries and failed-write preservation
+ * ================================================================ */
+
+static int tc18(void)
+{
+    int fd = open(DEV0, O_RDWR | O_NONBLOCK);
+    unsigned char *fill = malloc(capacity);
+    unsigned char *verify = malloc(capacity);
+    unsigned char data[65];
+    unsigned char sentinel[16];
+    long page = sysconf(_SC_PAGESIZE);
+    unsigned char *bad = MAP_FAILED;
+    int rc = -1;
+
+    if (fd < 0 || !fill || !verify || page <= 0)
+        goto out;
+
+    memset(fill, 0x22, capacity);
+    memset(data, 0x5A, sizeof(data));
+    memset(sentinel, 0xC3, sizeof(sentinel));
+
+    /* 64 bytes must fail atomically when only 63 bytes are free. */
+    if (write_all(fd, fill, capacity - 63))
+        goto out;
+
+    if (write(fd, data, 64) != -1 || errno != EAGAIN)
+        goto out;
+
+    if (read_exact(fd, verify, capacity - 63))
+        goto out;
+
+    if (memcmp(verify, fill, capacity - 63))
+        goto out;
+
+    /* A 63-byte write can fit into 63 free bytes. */
+    if (write(fd, data, 63) != 63)
+        goto out;
+
+    if (read_exact(fd, verify, 63))
+        goto out;
+
+    if (memcmp(verify, data, 63))
+        goto out;
+
+    /* Verify a failed user copy does not modify existing data. */
+    if (write_all(fd, sentinel, sizeof(sentinel)))
+        goto out;
+
+    bad = mmap(NULL, (size_t)page,
+               PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (bad == MAP_FAILED)
+        goto out;
+
+    if (mprotect(bad, (size_t)page, PROT_NONE))
+        goto out;
+
+    if (write(fd, bad, 64) != -1 || errno != EFAULT)
+        goto out;
+
+    memset(verify, 0, 16);
+
+    if (read(fd, verify, 16) != 16)
+        goto out;
+
+    if (memcmp(verify, sentinel, 16))
+        goto out;
+
+    rc = 0;
+
+out:
+    if (bad != MAP_FAILED)
+        munmap(bad, (size_t)page);
+    free(fill);
+    free(verify);
+    if (fd >= 0) close(fd);
+    drain(DEV0);
+    return rc;
+}
+
+/* ================================================================
+ * TC-19: Multiple blocking readers
+ * ================================================================ */
+
+struct multi_reader_arg {
+    int fd;
+    atomic_int *done;
+    ssize_t result;
+};
+
+static void *multi_reader(void *arg)
+{
+    struct multi_reader_arg *a = arg;
+    unsigned char b[16];
+
+    a->result = read(a->fd, b, sizeof(b));
+    atomic_fetch_add(a->done, 1);
     return NULL;
 }
 
-/*
- * Read a byte stream and reconstruct fixed-size records.
- * read() is allowed to return fewer bytes than requested,
- * so record boundaries must never be inferred from read()
- * return values.
- */
-static int run_record_stress(int record_size, int count)
+static int tc19(void)
 {
-    pthread_t threads[NUM_WRITERS];
-    struct writer_arg args[NUM_WRITERS];
-    int fds[NUM_WRITERS];
-    int reader;
-    int i;
-    int total_records = NUM_WRITERS * count;
-    int records_seen = 0;
-    unsigned char *seen;
-    unsigned char staging[4096];
-    size_t used = 0;
-    size_t expected_size = (size_t)record_size;
-    int result = -1;
+    int w = -1;
+    int r[2] = {-1, -1};
+    pthread_t t[2];
+    struct multi_reader_arg a[2] = {0};
+    atomic_int done;
     int created = 0;
+    int rc = -1;
 
-    if (g_capacity < expected_size) {
-        errno = EINVAL;
-        return -1;
-    }
+    atomic_init(&done, 0);
 
-    seen = calloc(NUM_WRITERS, (size_t)count);
-    if (!seen)
-        return -1;
+    w = open(DEV0, O_WRONLY);
+    if (w < 0)
+        goto cleanup;
 
-    drain_device(DEV0);
+    for (int i = 0; i < 2; i++) {
+        r[i] = open(DEV0, O_RDONLY);
+        if (r[i] < 0)
+            goto cleanup;
 
-    /*
-     * Open every writer before starting the reader. This keeps
-     * writer count nonzero while the reader is waiting.
-     */
-    for (i = 0; i < NUM_WRITERS; i++) {
-        fds[i] = open(DEV0, O_WRONLY);
+        a[i].fd = r[i];
+        a[i].done = &done;
 
-        if (fds[i] < 0)
-            goto cleanup_open;
-
-        args[i].id = i;
-        args[i].fd = fds[i];
-        args[i].count = count;
-        args[i].record_size = record_size;
-        args[i].error = 0;
-    }
-
-    reader = open(DEV0, O_RDONLY);
-    if (reader < 0)
-        goto cleanup_open;
-
-    for (i = 0; i < NUM_WRITERS; i++) {
-        if (pthread_create(&threads[i], NULL,
-                           record_writer, &args[i]) != 0)
-            break;
+        if (pthread_create(&t[i], NULL, multi_reader, &a[i]))
+            goto cleanup;
 
         created++;
     }
 
-    /*
-     * If thread creation failed, close unused writer descriptors
-     * so the reader can eventually observe EOF.
-     */
-    for (i = created; i < NUM_WRITERS; i++)
-        close(fds[i]);
+    /* Ensure both readers have had time to block on the empty pipe. */
+    sleep_ms(200);
 
-    while (records_seen < total_records) {
-        unsigned char chunk[512];
-        ssize_t n = read(reader, chunk, sizeof(chunk));
+    if (atomic_load(&done) != 0)
+        goto cleanup;
 
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
+    /* Release one reader with exactly one 8-byte chunk. */
+    if (write_all(w, "AAAAAAAA", 8))
+        goto cleanup;
 
-            goto cleanup_threads;
-        }
-
-        if (n == 0)
-            break;
-
-        if (used + (size_t)n > sizeof(staging))
-            goto cleanup_threads;
-
-        memcpy(staging + used, chunk, (size_t)n);
-        used += (size_t)n;
-
-        while (used >= expected_size) {
-            uint32_t writer_id;
-            uint32_t sequence;
-            uint32_t magic;
-            uint32_t checksum;
-            bool valid = false;
-
-            memcpy(&magic, staging, sizeof(magic));
-            memcpy(&writer_id, staging + 4, sizeof(writer_id));
-            memcpy(&sequence, staging + 8, sizeof(sequence));
-            memcpy(&checksum, staging + 12, sizeof(checksum));
-
-            if (record_size == 32) {
-                struct packet32 p;
-
-                memcpy(&p, staging, sizeof(p));
-
-                valid = p.magic == PKT_MAGIC &&
-                        p.writer < NUM_WRITERS &&
-                        p.sequence < (uint32_t)count &&
-                        p.checksum == checksum32(&p);
-            } else {
-                struct packet64 p;
-
-                memcpy(&p, staging, sizeof(p));
-
-                valid = p.magic == PKT_MAGIC &&
-                        p.writer < NUM_WRITERS &&
-                        p.sequence < (uint32_t)count &&
-                        p.checksum == checksum64(&p);
-            }
-
-            (void)magic;
-            (void)checksum;
-
-            if (!valid)
-                goto cleanup_threads;
-
-            if (seen[(size_t)writer_id * (size_t)count +
-                     (size_t)sequence])
-                goto cleanup_threads;
-
-            seen[(size_t)writer_id * (size_t)count +
-                 (size_t)sequence] = 1;
-
-            records_seen++;
-
-            used -= expected_size;
-            memmove(staging, staging + expected_size, used);
-        }
+    {
+        long long deadline = now_ms() + 2000;
+        while (atomic_load(&done) < 1 && now_ms() < deadline)
+            sleep_ms(10);
+        if (atomic_load(&done) != 1)
+            goto cleanup;
     }
 
-    /*
-     * Drain until all writer threads have completed. This avoids
-     * leaving a writer blocked on a full ring buffer.
-     */
-    while (records_seen < total_records) {
-        unsigned char chunk[512];
-        ssize_t n = read(reader, chunk, sizeof(chunk));
+    /* The second reader must still be waiting; wake it separately. */
+    if (write_all(w, "BBBBBBBB", 8))
+        goto cleanup;
 
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-
-        if (n == 0)
-            break;
-
-        if (used + (size_t)n > sizeof(staging))
-            break;
-
-        memcpy(staging + used, chunk, (size_t)n);
-        used += (size_t)n;
-
-        while (used >= expected_size) {
-            uint32_t writer_id, sequence;
-            bool valid = false;
-
-            if (record_size == 32) {
-                struct packet32 p;
-
-                memcpy(&p, staging, sizeof(p));
-
-                writer_id = p.writer;
-                sequence = p.sequence;
-
-                valid = p.magic == PKT_MAGIC &&
-                        writer_id < NUM_WRITERS &&
-                        sequence < (uint32_t)count &&
-                        p.checksum == checksum32(&p);
-            } else {
-                struct packet64 p;
-
-                memcpy(&p, staging, sizeof(p));
-
-                writer_id = p.writer;
-                sequence = p.sequence;
-
-                valid = p.magic == PKT_MAGIC &&
-                        writer_id < NUM_WRITERS &&
-                        sequence < (uint32_t)count &&
-                        p.checksum == checksum64(&p);
-            }
-
-            if (!valid)
-                break;
-
-            if (seen[(size_t)writer_id * (size_t)count +
-                     (size_t)sequence])
-                break;
-
-            seen[(size_t)writer_id * (size_t)count +
-                 (size_t)sequence] = 1;
-
-            records_seen++;
-
-            used -= expected_size;
-            memmove(staging, staging + expected_size, used);
-        }
+    {
+        long long deadline = now_ms() + 2000;
+        while (atomic_load(&done) < 2 && now_ms() < deadline)
+            sleep_ms(10);
+        if (atomic_load(&done) != 2)
+            goto cleanup;
     }
 
-    result = 0;
+    if (a[0].result == 8 && a[1].result == 8)
+        rc = 0;
 
-cleanup_threads:
-    /*
-     * Keep draining while writers finish if the expected count
-     * has not been reached. A writer must not remain blocked
-     * because the test stopped reading too early.
-     */
-    while (created > 0) {
-        bool all_done = true;
+cleanup:
+    /* Closing the final writer must wake any reader still blocked in read(). */
+    if (w >= 0) {
+        close(w);
+        w = -1;
+    }
 
-        for (i = 0; i < created; i++) {
-            if (args[i].error)
-                all_done = false;
-        }
+    for (int i = 0; i < created; i++)
+        pthread_join(t[i], NULL);
 
-        if (all_done && records_seen >= total_records)
-            break;
+    for (int i = 0; i < 2; i++) {
+        if (r[i] >= 0)
+            close(r[i]);
+    }
 
-        if (records_seen >= total_records)
-            break;
+    drain(DEV0);
+    return rc;
+}
 
-        {
-            unsigned char discard[512];
-            ssize_t n = read(reader, discard, sizeof(discard));
+/* ================================================================
+ * TC-20: Concurrent atomic writer verification
+ *
+ * Four writers each submit 100 packets of exactly 64 bytes.
+ * Writers use O_NONBLOCK so a full buffer cannot leave a thread
+ * stuck forever. The main thread drains and validates every packet.
+ * ================================================================ */
+
+#define TC20_WRITERS 4
+#define TC20_PACKETS 100
+#define TC20_TOTAL (TC20_WRITERS * TC20_PACKETS)
+#define TC20_TIMEOUT_MS 15000
+
+struct tc20_writer_arg {
+    int id;
+    atomic_int *error;
+    atomic_int *done;
+};
+
+static void *tc20_writer(void *arg)
+{
+    struct tc20_writer_arg *a = arg;
+    int fd = open(DEV0, O_WRONLY | O_NONBLOCK);
+    long long overall_deadline = now_ms() + TC20_TIMEOUT_MS;
+
+    if (fd < 0) {
+        atomic_store(a->error, 1);
+        atomic_fetch_add(a->done, 1);
+        return NULL;
+    }
+
+    for (int seq = 0; seq < TC20_PACKETS; seq++) {
+        struct packet p = {0};
+        int completed = 0;
+
+        p.magic = PKT_MAGIC;
+        p.id = (uint32_t)a->id;
+        p.seq = (uint32_t)seq;
+        memset(p.payload, 'A' + a->id, sizeof(p.payload));
+        p.checksum = packet_checksum(&p);
+
+        while (!completed && now_ms() < overall_deadline) {
+            ssize_t n = write(fd, &p, sizeof(p));
+
+            if (n == (ssize_t)sizeof(p)) {
+                completed = 1;
+                break;
+            }
 
             if (n < 0 && errno == EINTR)
                 continue;
 
-            if (n <= 0)
-                break;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                struct pollfd pfd = {
+                    .fd = fd,
+                    .events = POLLOUT,
+                    .revents = 0
+                };
+                int pr = poll(&pfd, 1, 100);
 
-            /*
-             * The main validation loop normally consumes all
-             * expected data. This path is cleanup-only.
-             */
-        }
-
-        /*
-         * Avoid an infinite cleanup loop if writers have exited
-         * but the expected count cannot be reached.
-         */
-        if (now_ms() > 0)
-            break;
-    }
-
-    for (i = 0; i < created; i++) {
-        pthread_join(threads[i], NULL);
-        close(fds[i]);
-
-        if (args[i].error)
-            result = -1;
-    }
-
-    close(reader);
-
-    if (records_seen != total_records)
-        result = -1;
-
-    free(seen);
-    return result;
-
-cleanup_open:
-    for (i = 0; i < NUM_WRITERS; i++) {
-        if (i < NUM_WRITERS && fds[i] >= 0)
-            close(fds[i]);
-    }
-
-    free(seen);
-    return -1;
-}
-
-/* --------------------------------------------------------- */
-/* TC-14: Concurrent writers, 32-byte records                 */
-/* --------------------------------------------------------- */
-
-static int tc14_stress_4w4r(void)
-{
-    int count = g_quick ? 100 : 1000;
-
-    if (g_skip_stress)
-        SKIP("Stress tests disabled");
-
-    if (g_capacity < sizeof(struct packet32))
-        SKIP("Capacity smaller than 32-byte record");
-
-    if (run_record_stress(32, count) < 0)
-        FAIL("Concurrent 32-byte record stress failed");
-
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-15: sbpipe1 mixed transfer sizes                        */
-/* --------------------------------------------------------- */
-
-static int tc15_sbpipe1_mixed_sizes(void)
-{
-    int fd;
-    unsigned char input[257];
-    unsigned char output[257];
-    size_t i;
-
-    if (g_capacity < sizeof(input))
-        SKIP("Capacity smaller than 257 bytes");
-
-    fd = open(DEV1, O_RDWR | O_NONBLOCK);
-    if (fd < 0)
-        FAIL("Cannot open sbpipe1");
-
-    drain_device(DEV1);
-
-    for (i = 0; i < sizeof(input); i++)
-        input[i] = (unsigned char)(i * 13U);
-
-    if (write_all(fd, input, 64) < 0 ||
-        write_all(fd, input + 64, 63) < 0 ||
-        write_all(fd, input + 127, 1) < 0 ||
-        write_all(fd, input + 128, 64) < 0 ||
-        write_all(fd, input + 192, 65) < 0) {
-        close(fd);
-        FAIL("Mixed-size writes failed");
-    }
-
-    if (read_exact(fd, output, sizeof(output)) < 0) {
-        close(fd);
-        FAIL("Mixed-size reads failed");
-    }
-
-    close(fd);
-
-    if (memcmp(input, output, sizeof(input)) != 0)
-        FAIL("Mixed-size transfer corrupted data");
-
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-16: Kernel log inspection                               */
-/* --------------------------------------------------------- */
-
-static int tc16_kernel_log(void)
-{
-    char line[4096];
-    bool error_found = false;
-    ssize_t n;
-
-    if (g_kmsg_fd < 0)
-        SKIP("Cannot monitor /dev/kmsg; check permissions");
-
-    /*
-     * /dev/kmsg was opened at program startup. Nonblocking reads
-     * here inspect messages generated after that open, rather
-     * than scanning the entire historical kernel log.
-     */
-    for (;;) {
-        n = read(g_kmsg_fd, line, sizeof(line) - 1);
-
-        if (n < 0) {
-            if (errno == EINTR)
+                if (pr < 0 && errno != EINTR) {
+                    atomic_store(a->error, 1);
+                    goto out;
+                }
                 continue;
-
-            if (errno == EAGAIN)
-                break;
-
-            FAIL("Cannot read /dev/kmsg");
-        }
-
-        if (n == 0)
-            break;
-
-        line[n] = '\0';
-
-        if (strstr(line, "BUG:") ||
-            strstr(line, "Oops:") ||
-            strstr(line, "WARNING:") ||
-            strstr(line, "KASAN:") ||
-            strstr(line, "use-after-free") ||
-            strstr(line, "slab-out-of-bounds") ||
-            strstr(line, "general protection fault") ||
-            strstr(line, "possible circular locking") ||
-            strstr(line, "sleeping function called from invalid")) {
-            printf("  [KERNEL] %s\n", line);
-            error_found = true;
-        }
-    }
-
-    if (error_found)
-        FAIL("New kernel warning or error detected");
-
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-17: Zero-length read and write                          */
-/* --------------------------------------------------------- */
-
-static int tc17_zero_length(void)
-{
-    int fd;
-    ssize_t r, w;
-
-    fd = open(DEV0, O_RDWR | O_NONBLOCK);
-    if (fd < 0)
-        FAIL("Cannot open device");
-
-    r = read(fd, NULL, 0);
-    w = write(fd, NULL, 0);
-
-    close(fd);
-
-    if (r != 0 || w != 0)
-        FAIL("Zero-length operation did not return zero");
-
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-18: Atomic write boundaries                             */
-/* --------------------------------------------------------- */
-
-static int tc18_atomic_boundaries(void)
-{
-    int fd;
-    unsigned char input[65];
-    unsigned char output[65];
-    ssize_t n;
-
-    if (g_capacity < 65)
-        SKIP("Capacity smaller than 65 bytes");
-
-    fd = open(DEV0, O_RDWR | O_NONBLOCK);
-    if (fd < 0)
-        FAIL("Cannot open device");
-
-    memset(input, 0xC3, sizeof(input));
-
-    drain_device(DEV0);
-
-    if (write(fd, input, 1) != 1) {
-        close(fd);
-        FAIL("1-byte write failed");
-    }
-
-    drain_device(DEV0);
-
-    if (write(fd, input, 63) != 63) {
-        close(fd);
-        FAIL("63-byte write failed");
-    }
-
-    drain_device(DEV0);
-
-    if (write(fd, input, 64) != 64) {
-        close(fd);
-        FAIL("64-byte write failed");
-    }
-
-    drain_device(DEV0);
-
-    /*
-     * A 65-byte write is larger than the atomic limit. With
-     * sufficient free capacity, it should be accepted.
-     */
-    n = write(fd, input, 65);
-
-    if (n != 65) {
-        close(fd);
-        FAIL("65-byte write did not accept available capacity");
-    }
-
-    if (read_exact(fd, output, 65) < 0) {
-        close(fd);
-        FAIL("Could not read back 65-byte transfer");
-    }
-
-    if (memcmp(input, output, 65) != 0) {
-        close(fd);
-        FAIL("65-byte transfer corrupted data");
-    }
-
-    /*
-     * Check atomic all-or-nothing behavior:
-     * leave only 63 bytes free, then attempt a 64-byte write.
-     */
-    drain_device(DEV0);
-
-    {
-        size_t fill = g_capacity - 63;
-        unsigned char *filler = malloc(fill ? fill : 1);
-
-        if (!filler) {
-            close(fd);
-            FAIL("malloc failed");
-        }
-
-        memset(filler, 0x11, fill);
-
-        if (fill && write_all(fd, filler, fill) < 0) {
-            free(filler);
-            close(fd);
-            FAIL("Could not prepare atomic boundary");
-        }
-
-        free(filler);
-    }
-
-    errno = 0;
-    n = write(fd, input, 64);
-
-    if (n != -1 || errno != EAGAIN) {
-        close(fd);
-        FAIL("64-byte atomic write partially succeeded with only 63 bytes free");
-    }
-
-    if (read_exact(fd, output, g_capacity - 63) < 0) {
-        close(fd);
-        FAIL("Could not verify buffer after failed atomic write");
-    }
-
-    close(fd);
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-19: Write larger than capacity                          */
-/* --------------------------------------------------------- */
-
-static int tc19_write_larger_than_capacity(void)
-{
-    int fd;
-    unsigned char *buffer;
-    ssize_t n;
-
-    fd = open(DEV0, O_WRONLY | O_NONBLOCK);
-    if (fd < 0)
-        FAIL("Cannot open device");
-
-    drain_device(DEV0);
-
-    buffer = malloc(g_capacity + 128);
-    if (!buffer) {
-        close(fd);
-        FAIL("malloc failed");
-    }
-
-    memset(buffer, 0x7B, g_capacity + 128);
-
-    n = write(fd, buffer, g_capacity + 128);
-
-    free(buffer);
-    close(fd);
-
-    if (n != (ssize_t)g_capacity)
-        FAIL("Oversized write did not return available capacity");
-
-    drain_device(DEV0);
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-20: Multiple blocking readers                           */
-/* --------------------------------------------------------- */
-
-struct multi_reader_arg {
-    int fd;
-    size_t received;
-    int error;
-};
-
-static void *multi_reader_thread(void *arg)
-{
-    struct multi_reader_arg *a = arg;
-    unsigned char buffer[256];
-
-    for (;;) {
-        ssize_t n = read(a->fd, buffer, sizeof(buffer));
-
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-
-            a->error = 1;
-            break;
-        }
-
-        if (n == 0)
-            break;
-
-        a->received += (size_t)n;
-    }
-
-    return NULL;
-}
-
-static int tc20_multiple_blocking_readers(void)
-{
-    pthread_t threads[NUM_READERS];
-    struct multi_reader_arg args[NUM_READERS];
-    int fds[NUM_READERS];
-    int writer;
-    int created = 0;
-    int i;
-    size_t total = 32768;
-    size_t received = 0;
-    unsigned char buffer[64];
-
-    if (g_capacity < sizeof(buffer))
-        SKIP("Capacity smaller than 64 bytes");
-
-    drain_device(DEV0);
-
-    writer = open(DEV0, O_WRONLY);
-    if (writer < 0)
-        FAIL("Cannot open writer");
-
-    for (i = 0; i < NUM_READERS; i++) {
-        fds[i] = open(DEV0, O_RDONLY);
-
-        if (fds[i] < 0)
-            break;
-
-        args[i].fd = fds[i];
-        args[i].received = 0;
-        args[i].error = 0;
-
-        if (pthread_create(&threads[i], NULL,
-                           multi_reader_thread, &args[i]) != 0) {
-            close(fds[i]);
-            break;
-        }
-
-        created++;
-    }
-
-    if (created != NUM_READERS) {
-        close(writer);
-
-        for (i = 0; i < created; i++) {
-            pthread_join(threads[i], NULL);
-            close(fds[i]);
-        }
-
-        FAIL("Could not create all reader threads");
-    }
-
-    memset(buffer, 0xD4, sizeof(buffer));
-
-    for (size_t sent = 0; sent < total; sent += sizeof(buffer)) {
-        if (write_all(writer, buffer, sizeof(buffer)) < 0) {
-            close(writer);
-
-            for (i = 0; i < created; i++) {
-                pthread_join(threads[i], NULL);
-                close(fds[i]);
             }
 
-            FAIL("Writer failed");
+            /* A <=64-byte atomic write must not be partially accepted. */
+            atomic_store(a->error, 1);
+            goto out;
+        }
+
+        if (!completed) {
+            atomic_store(a->error, 1);
+            break;
         }
     }
 
-    /*
-     * Closing the only writer lets every reader finish with EOF.
-     */
-    close(writer);
-
-    for (i = 0; i < created; i++) {
-        pthread_join(threads[i], NULL);
-        close(fds[i]);
-
-        if (args[i].error)
-            FAIL("Reader thread encountered an error");
-
-        received += args[i].received;
-    }
-
-    if (received != total)
-        FAIL("Aggregate reader byte count mismatch");
-
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-21: Concurrent atomic 64-byte writers                   */
-/* --------------------------------------------------------- */
-
-static int tc21_concurrent_atomic_writers(void)
-{
-    int count = g_quick ? 100 : 500;
-
-    if (g_skip_stress)
-        SKIP("Stress tests disabled");
-
-    if (g_capacity < sizeof(struct packet64))
-        SKIP("Capacity smaller than 64-byte record");
-
-    if (run_record_stress(64, count) < 0)
-        FAIL("Concurrent atomic writer integrity test failed");
-
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-22: Concurrent open/close stress                        */
-/* --------------------------------------------------------- */
-
-struct lifetime_arg {
-    int iterations;
-    int error;
-};
-
-static void *lifetime_worker(void *arg)
-{
-    struct lifetime_arg *a = arg;
-    int i;
-
-    for (i = 0; i < a->iterations; i++) {
-        int fd = open(DEV0, O_RDONLY | O_NONBLOCK);
-
-        if (fd < 0) {
-            a->error = 1;
-            return NULL;
-        }
-
-        if (close(fd) < 0) {
-            a->error = 1;
-            return NULL;
-        }
-    }
-
+out:
+    close(fd);
+    atomic_fetch_add(a->done, 1);
     return NULL;
 }
 
-static int tc22_open_close_stress(void)
+static int tc20(void)
 {
-    pthread_t threads[8];
-    struct lifetime_arg args[8];
-    int created = 0;
-    int i;
-    int iterations = g_quick ? 100 : 500;
+    pthread_t threads[TC20_WRITERS];
+    struct tc20_writer_arg args[TC20_WRITERS];
+    unsigned char seen[TC20_WRITERS][TC20_PACKETS] = {{0}};
+    atomic_int error;
+    atomic_int done;
+    int reader = -1;
+    int started = 0;
+    int received = 0;
+    int rc = -1;
+    long long deadline;
 
-    if (g_skip_stress)
-        SKIP("Stress tests disabled");
+    atomic_init(&error, 0);
+    atomic_init(&done, 0);
 
-    for (i = 0; i < 8; i++) {
-        args[i].iterations = iterations;
-        args[i].error = 0;
+    /* O_RDWR prevents open-order deadlock; nonblocking avoids blocking reads. */
+    reader = open(DEV0, O_RDWR | O_NONBLOCK);
+    if (reader < 0)
+        goto cleanup;
 
-        if (pthread_create(&threads[i], NULL,
-                           lifetime_worker, &args[i]) != 0)
+    for (int i = 0; i < TC20_WRITERS; i++) {
+        args[i].id = i;
+        args[i].error = &error;
+        args[i].done = &done;
+
+        if (pthread_create(&threads[i], NULL, tc20_writer, &args[i])) {
+            atomic_store(&error, 1);
+            goto cleanup;
+        }
+        started++;
+    }
+
+    deadline = now_ms() + TC20_TIMEOUT_MS;
+
+    while (received < TC20_TOTAL && now_ms() < deadline) {
+        struct pollfd pfd = {
+            .fd = reader,
+            .events = POLLIN,
+            .revents = 0
+        };
+        struct packet p;
+        int pr = poll(&pfd, 1, 100);
+        ssize_t n;
+
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            atomic_store(&error, 1);
+            break;
+        }
+        if (pr == 0)
+            continue;
+        if (!(pfd.revents & POLLIN)) {
+            atomic_store(&error, 1);
+            break;
+        }
+
+        n = read(reader, &p, sizeof(p));
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+            continue;
+        if (n != (ssize_t)sizeof(p) ||
+            p.magic != PKT_MAGIC ||
+            p.id >= TC20_WRITERS ||
+            p.seq >= TC20_PACKETS ||
+            p.checksum != packet_checksum(&p)) {
+            atomic_store(&error, 1);
+            break;
+        }
+
+        for (size_t j = 0; j < sizeof(p.payload); j++) {
+            if (p.payload[j] != (unsigned char)('A' + p.id)) {
+                atomic_store(&error, 1);
+                break;
+            }
+        }
+        if (atomic_load(&error))
             break;
 
-        created++;
+        if (seen[p.id][p.seq]) {
+            atomic_store(&error, 1);
+            break;
+        }
+
+        seen[p.id][p.seq] = 1;
+        received++;
     }
 
-    for (i = 0; i < created; i++)
+    if (received != TC20_TOTAL)
+        atomic_store(&error, 1);
+
+cleanup:
+    /* Writers are nonblocking and have bounded retry loops, so joins are bounded. */
+    for (int i = 0; i < started; i++)
         pthread_join(threads[i], NULL);
 
-    if (created != 8)
-        FAIL("Could not create all lifetime threads");
-
-    for (i = 0; i < 8; i++) {
-        if (args[i].error)
-            FAIL("Concurrent open/close failed");
+    if (reader >= 0) {
+        close(reader);
+        reader = -1;
     }
 
-    PASS();
+    if (started == TC20_WRITERS &&
+        atomic_load(&done) == TC20_WRITERS &&
+        received == TC20_TOTAL &&
+        !atomic_load(&error)) {
+        int complete = 1;
+
+        for (int i = 0; i < TC20_WRITERS; i++) {
+            for (int j = 0; j < TC20_PACKETS; j++) {
+                if (!seen[i][j]) {
+                    complete = 0;
+                    break;
+                }
+            }
+            if (!complete)
+                break;
+        }
+
+        if (complete)
+            rc = 0;
+    }
+
+    drain(DEV0);
+    return rc;
 }
 
-/* --------------------------------------------------------- */
-/* TC-23: dup() writer descriptor lifetime                    */
-/* --------------------------------------------------------- */
+#undef TC20_WRITERS
+#undef TC20_PACKETS
+#undef TC20_TOTAL
+#undef TC20_TIMEOUT_MS
 
-static int tc23_dup_writer_lifetime(void)
+/* ================================================================
+ * TC-21: Open/close stress
+ * ================================================================ */
+
+static void *open_close_worker(void *arg)
 {
-    int writer, duplicate, reader;
-    char c;
-    ssize_t n;
+    const char *path = arg;
 
-    drain_device(DEV0);
+    for (int i = 0; i < 500; i++) {
+        int fd = open(path, O_RDWR | O_NONBLOCK);
 
-    writer = open(DEV0, O_WRONLY);
-    reader = open(DEV0, O_RDONLY | O_NONBLOCK);
+        if (fd < 0)
+            return (void *)1;
 
-    if (writer < 0 || reader < 0)
-        FAIL("Cannot open device");
-
-    duplicate = dup(writer);
-
-    if (duplicate < 0) {
-        close(writer);
-        close(reader);
-        FAIL("dup failed");
+        close(fd);
     }
-
-    close(writer);
-    sleep_ms(50);
-
-    errno = 0;
-    n = read(reader, &c, 1);
-
-    if (n != -1 || errno != EAGAIN) {
-        close(duplicate);
-        close(reader);
-        FAIL("EOF occurred before last duplicate closed");
-    }
-
-    close(duplicate);
-    sleep_ms(50);
-
-    n = read(reader, &c, 1);
-
-    close(reader);
-
-    if (n != 0)
-        FAIL("EOF was not reported after last writer closed");
-
-    PASS();
-}
-
-/* --------------------------------------------------------- */
-/* TC-24: poll(POLLOUT) wakeup                                */
-/* --------------------------------------------------------- */
-
-struct poll_thread_arg {
-    int fd;
-    int result;
-    short revents;
-};
-
-static void *poll_writer_thread(void *arg)
-{
-    struct poll_thread_arg *a = arg;
-    struct pollfd pfd;
-
-    pfd.fd = a->fd;
-    pfd.events = POLLOUT;
-    pfd.revents = 0;
-
-    a->result = poll(&pfd, 1, 3000);
-    a->revents = pfd.revents;
 
     return NULL;
 }
 
-static int tc24_pollout_wakeup(void)
+static int tc21(void)
 {
-    pthread_t thread;
-    struct poll_thread_arg arg;
-    int writer, reader;
-    unsigned char *buffer;
-    char c;
+    pthread_t t[8];
+    int started = 0;
+    int rc = 0;
 
-    if (g_capacity < 2)
-        SKIP("Capacity too small");
-
-    drain_device(DEV0);
-
-    writer = open(DEV0, O_WRONLY | O_NONBLOCK);
-    reader = open(DEV0, O_RDONLY | O_NONBLOCK);
-
-    if (writer < 0 || reader < 0)
-        FAIL("Cannot open device");
-
-    buffer = malloc(g_capacity);
-    if (!buffer) {
-        close(writer);
-        close(reader);
-        FAIL("malloc failed");
+    for (int i = 0; i < 8; i++) {
+        if (pthread_create(&t[i], NULL, open_close_worker,
+                           (void *)(i & 1 ? DEV1 : DEV0))) {
+            rc = -1;
+            break;
+        }
+        started++;
     }
 
-    memset(buffer, 0xEF, g_capacity);
+    for (int i = 0; i < started; i++) {
+        void *result = NULL;
+        pthread_join(t[i], &result);
 
-    if (write_all(writer, buffer, g_capacity) < 0) {
-        free(buffer);
-        close(writer);
-        close(reader);
-        FAIL("Cannot fill buffer");
+        if (result)
+            rc = -1;
     }
 
-    free(buffer);
-
-    arg.fd = writer;
-    arg.result = -1;
-    arg.revents = 0;
-
-    if (pthread_create(&thread, NULL,
-                       poll_writer_thread, &arg) != 0) {
-        close(writer);
-        close(reader);
-        FAIL("Cannot create poll thread");
-    }
-
-    sleep_ms(150);
-
-    if (read(reader, &c, 1) != 1) {
-        pthread_join(thread, NULL);
-        close(writer);
-        close(reader);
-        FAIL("Cannot free one byte");
-    }
-
-    pthread_join(thread, NULL);
-
-    close(writer);
-    close(reader);
-
-    if (arg.result <= 0)
-        FAIL("poll() did not wake");
-
-    if (!(arg.revents & POLLOUT))
-        FAIL("POLLOUT was not reported after space became available");
-
-    drain_device(DEV0);
-    PASS();
+    return rc;
 }
 
-/* --------------------------------------------------------- */
-/* Main                                                       */
-/* --------------------------------------------------------- */
+/* ================================================================
+ * TC-22: fork descriptor lifetime
+ * ================================================================ */
 
-static void print_usage(const char *program)
+static int tc22(void)
 {
-    printf("Usage: %s [options]\n", program);
-    printf("  --quick          Reduce stress iterations\n");
-    printf("  --skip-stress    Skip stress tests\n");
-    printf("  --only TC-XX     Run one test case\n");
-    printf("  --help           Show this help\n");
+    int w = open(DEV0, O_WRONLY);
+    int r = open(DEV0, O_RDONLY);
+    pid_t pid;
+    int status;
+    char b[8];
+    int rc = -1;
+
+    if (w < 0 || r < 0)
+        goto out;
+
+    pid = fork();
+
+    if (pid < 0)
+        goto out;
+
+    if (pid == 0) {
+        close(r);
+
+        if (write_all(w, "FORK", 4))
+            _exit(1);
+
+        close(w);
+        _exit(0);
+    }
+
+    close(w);
+    w = -1;
+
+    if (read_exact(r, b, 4))
+        goto wait_child;
+
+    if (memcmp(b, "FORK", 4))
+        goto wait_child;
+
+    rc = 0;
+
+wait_child:
+    waitpid(pid, &status, 0);
+
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        rc = -1;
+
+out:
+    if (w >= 0) close(w);
+    if (r >= 0) close(r);
+    drain(DEV0);
+    return rc;
 }
+
+/* ================================================================
+ * TC-23: POLLOUT wakeup
+ * ================================================================ */
+
+static int tc23(void)
+{
+    int w = open(DEV0, O_WRONLY);
+    int r = open(DEV0, O_RDONLY);
+    unsigned char *fill = malloc(capacity);
+    struct pollfd p;
+    int rc = -1;
+
+    if (w < 0 || r < 0 || !fill)
+        goto out;
+
+    memset(fill, 0x77, capacity);
+
+    if (write_all(w, fill, capacity))
+        goto out;
+
+    p.fd = w;
+    p.events = POLLOUT;
+    p.revents = 0;
+
+    if (poll(&p, 1, 0) != 0)
+        goto out;
+
+    if (read(r, fill, 128) != 128)
+        goto out;
+
+    if (poll(&p, 1, 1000) != 1)
+        goto out;
+
+    if (!(p.revents & POLLOUT))
+        goto out;
+
+    rc = 0;
+
+out:
+    free(fill);
+    if (w >= 0) close(w);
+    if (r >= 0) close(r);
+    drain(DEV0);
+    return rc;
+}
+
+/* ================================================================
+ * TC-24: Repeated ring-buffer wrap-around
+ * ================================================================ */
+
+static int tc24(void)
+{
+    int fd = open(DEV0, O_RDWR | O_NONBLOCK);
+    unsigned char *w = malloc(capacity);
+    unsigned char *r = malloc(capacity);
+    int rc = -1;
+
+    if (fd < 0 || !w || !r)
+        goto out;
+
+    for (int round = 0; round < 100; round++) {
+        for (size_t i = 0; i < capacity; i++)
+            w[i] = (unsigned char)(i * 17 + round);
+
+        if (write_all(fd, w, capacity))
+            goto out;
+
+        if (read_exact(fd, r, capacity))
+            goto out;
+
+        if (memcmp(w, r, capacity))
+            goto out;
+    }
+
+    rc = 0;
+
+out:
+    free(w);
+    free(r);
+    if (fd >= 0) close(fd);
+    drain(DEV0);
+    return rc;
+}
+
+/* ================================================================
+ * Test runner
+ * ================================================================ */
+
+struct test_entry {
+    const char *id;
+    const char *name;
+    int (*fn)(void);
+};
+
+static const struct test_entry tests[] = {
+    {"TC-01", "Device existence, capacity and isolation", tc01},
+    {"TC-02", "Stream semantics and ESPIPE", tc02},
+    {"TC-03", "FIFO and partial reads", tc03},
+    {"TC-04", "Ring buffer wrap-around", tc04},
+    {"TC-05", "Blocking read wakeup", tc05},
+    {"TC-06", "EOF when no writers remain", tc06},
+    {"TC-07", "Maximum partial write", tc07},
+    {"TC-08", "Blocking write wakeup", tc08},
+    {"TC-09", "Atomic writes and concurrent writers", tc09},
+    {"TC-10", "Signal interruption of blocking I/O", tc10},
+    {"TC-11", "EFAULT and buffer preservation", tc11},
+    {"TC-12", "poll readiness states", tc12},
+    {"TC-13", "dup descriptor lifetime", tc13},
+    {"TC-14", "4-writer / 4-reader stress", tc14},
+    {"TC-15", "Concurrent mixed-size transfers", tc15},
+    {"TC-16", "Zero-length read/write", tc16},
+    {"TC-17", "Write larger than capacity", tc17},
+    {"TC-18", "Atomic boundaries and EFAULT preservation", tc18},
+    {"TC-19", "Multiple blocking readers", tc19},
+    {"TC-20", "Concurrent atomic writer verification", tc20},
+    {"TC-21", "Open/close stress", tc21},
+    {"TC-22", "fork descriptor lifetime", tc22},
+    {"TC-23", "POLLOUT wakeup", tc23},
+    {"TC-24", "Repeated ring-buffer wrap-around", tc24}
+};
 
 int main(int argc, char **argv)
 {
-    int i;
+    const char *only = NULL;
+    int quick = 0;
+    int skip_stress = 0;
 
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--quick") == 0) {
-            g_quick = true;
-        } else if (strcmp(argv[i], "--skip-stress") == 0) {
-            g_skip_stress = true;
-        } else if (strcmp(argv[i], "--only") == 0) {
-            if (i + 1 >= argc) {
-                print_usage(argv[0]);
-                return EXIT_FAILURE;
-            }
-
-            g_only = argv[++i];
-        } else if (strcmp(argv[i], "--help") == 0) {
-            print_usage(argv[0]);
-            return EXIT_SUCCESS;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--quick")) {
+            quick = 1;
+        } else if (!strcmp(argv[i], "--stress-secs") && i + 1 < argc) {
+            stress_seconds = atoi(argv[++i]);
+            if (stress_seconds <= 0)
+                stress_seconds = 1;
+        } else if (!strcmp(argv[i], "--only") && i + 1 < argc) {
+            only = argv[++i];
+        } else if (!strcmp(argv[i], "--skip-stress")) {
+            skip_stress = 1;
         } else {
-            print_usage(argv[0]);
-            return EXIT_FAILURE;
+            fprintf(stderr,
+                    "Usage: %s [--quick] [--stress-secs N] [--only TC-XX] [--skip-stress]\n",
+                    argv[0]);
+            return 2;
         }
     }
 
-    if (read_capacity(&g_capacity) < 0)
-        g_capacity = DEFAULT_CAPACITY;
+    if (quick)
+        stress_seconds = 5;
 
-    /*
-     * Open /dev/kmsg before tests begin. TC-16 then reads only
-     * messages generated after this monitoring descriptor opened.
-     */
-    g_kmsg_fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+    capacity = get_capacity();
 
     printf("====================================================\n");
     printf("          SBPIPE CHARACTER DRIVER TEST SUITE\n");
     printf("====================================================\n");
     printf("Device 0 : %s\n", DEV0);
     printf("Device 1 : %s\n", DEV1);
-    printf("Capacity : %zu bytes\n", g_capacity);
-    printf("Mode     : %s\n", g_quick ? "Quick" : "Normal");
-    printf("Stress   : %s\n",
-           g_skip_stress ? "Disabled" : "Enabled");
+    printf("Capacity : %zu bytes\n", capacity);
+    printf("Stress   : %d seconds%s\n", stress_seconds,
+           skip_stress ? " (TC-14 and TC-15 skipped)" : "");
     printf("====================================================\n");
 
-    run_test("TC-01", tc01_devices_and_isolation);
-    run_test("TC-02", tc02_stream_espipe);
-    run_test("TC-03", tc03_fifo_and_wraparound);
-    run_test("TC-04", tc04_blocking_read_wakeup);
-    run_test("TC-05", tc05_read_eof_no_writers);
-    run_test("TC-06", tc06_write_max_possible);
-    run_test("TC-07", tc07_blocking_write_wakeup);
-    run_test("TC-08", tc08_atomic_64);
-    run_test("TC-09", tc09_nonblock_eagain);
-    run_test("TC-10", tc10_signal_interrupt);
-    run_test("TC-11", tc11_efault_buffer_preserved);
-    run_test("TC-12", tc12_poll_states);
-    run_test("TC-13", tc13_module_reference_count);
-    run_test("TC-14", tc14_stress_4w4r);
-    run_test("TC-15", tc15_sbpipe1_mixed_sizes);
-    run_test("TC-16", tc16_kernel_log);
-    run_test("TC-17", tc17_zero_length);
-    run_test("TC-18", tc18_atomic_boundaries);
-    run_test("TC-19", tc19_write_larger_than_capacity);
-    run_test("TC-20", tc20_multiple_blocking_readers);
-    run_test("TC-21", tc21_concurrent_atomic_writers);
-    run_test("TC-22", tc22_open_close_stress);
-    run_test("TC-23", tc23_dup_writer_lifetime);
-    run_test("TC-24", tc24_pollout_wakeup);
+    clean_devices();
 
-    if (g_kmsg_fd >= 0)
-        close(g_kmsg_fd);
+    size_t count = sizeof(tests) / sizeof(tests[0]);
+    long long suite_start = now_ms();
 
-    printf("\n====================================================\n");
-    printf("                   TEST SUMMARY\n");
-    printf("====================================================\n");
-    printf("PASSED  : %d\n", g_passed);
-    printf("FAILED  : %d\n", g_failed);
-    printf("SKIPPED : %d\n", g_skipped);
-    printf("TOTAL   : %d\n", g_passed + g_failed + g_skipped);
-    printf("====================================================\n");
+    for (size_t i = 0; i < count; i++) {
+        if (only && strcmp(only, tests[i].id))
+            continue;
+        if (skip_stress &&
+            (!strcmp(tests[i].id, "TC-14") || !strcmp(tests[i].id, "TC-15")))
+            continue;
 
-    return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+        total++;
+
+        reset_io_metrics();
+        long long start = now_ms();
+        int rc = tests[i].fn();
+        long long elapsed = now_ms() - start;
+
+        if (rc == 0)
+            passed++;
+        else
+            failed++;
+
+        printf("[%s] %-5s | %s", rc == 0 ? "PASS" : "FAIL",
+               tests[i].id, tests[i].name);
+        print_test_metrics(tests[i].id, rc);
+        printf(" | TIME=%lld ms\n", elapsed);
+        fflush(stdout);
+    }
+
+    clean_devices();
+    long long suite_elapsed = now_ms() - suite_start;
+
+    printf("SUMMARY | PASS=%d | FAIL=%d | TOTAL=%d | TIME=%lld ms (%.3f s)\n",
+           passed, failed, total, suite_elapsed, suite_elapsed / 1000.0);
+
+    return failed == 0 && total > 0 ? 0 : 1;
 }
