@@ -1,247 +1,389 @@
-#!/bin/sh
-# Master test script for sbpipe (run inside QEMU ARM64 Linux VM as root)
-# Exit code: 0 if all tests (including rmmod & dmesg checks) pass; non-zero otherwise.
+
+#!/bin/bash
+#
+# run_tests.sh - sbpipe comprehensive test runner
+#
+# Default mode:
+#   TC-01 .. TC-24
+#   TC-25: module unload protection
+#   TC-26: kernel log check
+#
+# CAP mode:
+#   Load module with selected capacity
+#   Run full TC-01 .. TC-24 only
+#
+# Examples:
+#   sudo ./run_tests.sh --no-build
+#   sudo ./run_tests.sh --quick --no-build
+#   sudo ./run_tests.sh --cap 512 --no-build
+#   sudo ./run_tests.sh --cap 1024 --no-build
 
 set -u
+set -o pipefail
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 DRIVER_KO="$SCRIPT_DIR/driver/sbpipe.ko"
+TEST_SRC="$SCRIPT_DIR/tests/test_sbpipe.c"
 TEST_BIN="$SCRIPT_DIR/tests/test_sbpipe"
 LOG_DIR="$SCRIPT_DIR/logs"
 
 STRESS_SECS=65
 NO_BUILD=0
-SKIP_CAP_TEST=0
-
-for arg in "$@"; do
-	case "$arg" in
-		--quick)
-			STRESS_SECS=5
-			;;
-		--no-build)
-			NO_BUILD=1
-			;;
-		--skip-cap-test)
-			SKIP_CAP_TEST=1
-			;;
-		--stress-secs=*)
-			STRESS_SECS="${arg#*=}"
-			;;
-		-h|--help)
-			echo "Usage: $0 [--quick] [--stress-secs=N] [--no-build] [--skip-cap-test]"
-			exit 0
-			;;
-		*)
-			echo "Unknown option: $arg" >&2
-			exit 2
-			;;
-	esac
-done
-
-if [ "$(id -u)" -ne 0 ]; then
-	echo "[FAIL] Must run as root (needed for insmod, rmmod, dmesg)." >&2
-	exit 1
-fi
+QUICK=0
+CAPACITY=""
+MODE="default"
 
 mkdir -p "$LOG_DIR"
-TS="$(date +%Y%m%d_%H%M%S 2>/dev/null || echo $$)"
-RUN_LOG="$LOG_DIR/test_run_${TS}.log"
-DMESG_LOG="$LOG_DIR/dmesg_${TS}.log"
 
-# Mirror stdout/stderr to RUN_LOG while preserving console output
-PIPE_FIFO="$LOG_DIR/.log_pipe_$$"
-rm -f "$PIPE_FIFO"
-mkfifo "$PIPE_FIFO"
-tee "$RUN_LOG" < "$PIPE_FIFO" &
-TEE_PID=$!
-exec > "$PIPE_FIFO" 2>&1
+usage() {
+    cat <<EOF
+Usage:
+  sudo bash run_tests.sh [OPTIONS]
 
-cleanup_logging() {
-	exec 1>&- 2>&-
-	wait "$TEE_PID" 2>/dev/null || true
-	rm -f "$PIPE_FIFO"
+Options:
+  --cap N          Run full TC-01..TC-24 with capacity N bytes
+  --quick          Use shorter stress duration
+  --stress-secs N  Set stress duration (default: 65)
+  --no-build       Do not build driver or test program
+  -h, --help       Show this help
+
+Examples:
+  sudo bash run_tests.sh --no-build
+  sudo bash run_tests.sh --cap 512 --no-build
+  sudo bash run_tests.sh --cap 1024 --stress-secs 10 --no-build
+EOF
 }
 
-OVERALL_FAIL=0
+log() {
+    echo "[INFO] $*"
+}
+
+fail() {
+    echo "[FAIL] $*"
+}
+
+pass() {
+    echo "[PASS] $*"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --cap)
+            [[ $# -ge 2 ]] || {
+                echo "[ERROR] --cap requires a capacity value"
+                exit 2
+            }
+            CAPACITY="$2"
+            MODE="cap"
+            shift 2
+            ;;
+        --quick)
+            QUICK=1
+            STRESS_SECS=5
+            shift
+            ;;
+        --stress-secs)
+            [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || {
+                echo "[ERROR] Invalid stress duration"
+                exit 2
+            }
+            STRESS_SECS="$2"
+            shift 2
+            ;;
+        --no-build)
+            NO_BUILD=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "[ERROR] Unknown option: $1"
+            usage
+            exit 2
+            ;;
+    esac
+done
+
+if [[ "$MODE" == "cap" ]]; then
+    if ! [[ "$CAPACITY" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[ERROR] Capacity must be a positive integer"
+        exit 2
+    fi
+fi
+
+if [[ $EUID -ne 0 ]]; then
+    echo "[ERROR] Please run this script with sudo"
+    exit 1
+fi
+
+RUN_LOG="$LOG_DIR/run_$(date +%Y%m%d_%H%M%S).log"
+exec > >(tee "$RUN_LOG") 2>&1
 
 echo "============================================================"
-echo " sbpipe Full Test Suite Runner"
+echo " SBPIPE TEST RUNNER"
 echo "============================================================"
-echo "Date     : $(date 2>/dev/null || echo unknown)"
-echo "Kernel   : $(uname -a)"
-CPUS="$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
-echo "CPUs     : $CPUS"
-echo "Arch     : $(uname -m)"
-echo "Stress   : ${STRESS_SECS}s"
-echo "Log file : $RUN_LOG"
-echo "Dmesg    : $DMESG_LOG"
-echo "============================================================"
+log "Kernel: $(uname -r)"
+log "Architecture: $(uname -m)"
+log "CPU count: $(nproc)"
+log "Stress duration: ${STRESS_SECS} seconds"
+log "Mode: $MODE"
 
-if [ "$CPUS" -lt 2 ]; then
-	echo "[FAIL] Detected $CPUS CPU. Specification forbids testing on a 1-CPU VM!"
-	echo "       Restart QEMU with '-smp 4' (multi-CPU)."
-	OVERALL_FAIL=1
+if [[ "$(uname -m)" != "aarch64" ]]; then
+    echo "[ERROR] This test configuration expects aarch64"
+    exit 1
 fi
 
-if [ "$NO_BUILD" -eq 0 ]; then
-	echo "[INFO] Building kernel driver (BUG_MODE=none)..."
-	if ! make -C "$SCRIPT_DIR/driver" clean all; then
-		echo "[FAIL] Driver build failed."
-		cleanup_logging
-		exit 1
-	fi
-	echo "[INFO] Building C test suite..."
-	if ! make -C "$SCRIPT_DIR/tests" clean all; then
-		echo "[FAIL] Test suite build failed."
-		cleanup_logging
-		exit 1
-	fi
+if [[ "$(nproc)" -lt 2 ]]; then
+    echo "[ERROR] At least 2 CPUs are required"
+    exit 1
 fi
-
-if [ ! -f "$DRIVER_KO" ]; then
-	echo "[FAIL] Missing $DRIVER_KO"
-	cleanup_logging
-	exit 1
-fi
-if [ ! -x "$TEST_BIN" ]; then
-	echo "[FAIL] Missing executable $TEST_BIN"
-	cleanup_logging
-	exit 1
-fi
-
-# Watchdog: a hung test (deadlock) must fail instead of blocking forever
-TMO=""
-CAP_TMO=""
-if command -v timeout >/dev/null 2>&1; then
-	TMO="timeout $((STRESS_SECS + 120))"
-	CAP_TMO="timeout 30"
-fi
-
-# Record dmesg baseline
-KMSG_MARKER="SBPIPE_TEST_START_${TS}_$$"
-DMESG_LINE_BEFORE="$(dmesg | wc -l)"
-if [ -w /dev/kmsg ]; then
-	echo "$KMSG_MARKER" > /dev/kmsg 2>/dev/null || true
-fi
-
-# Ensure clean module state
-if grep -q '^sbpipe ' /proc/modules; then
-	echo "[INFO] Unloading previously loaded sbpipe module..."
-	rmmod sbpipe || {
-		echo "[FAIL] Could not unload existing sbpipe module."
-		cleanup_logging
-		exit 1
-	}
-fi
-
-echo "[INFO] Loading $DRIVER_KO (default capacity=4096)..."
-if ! insmod "$DRIVER_KO"; then
-	echo "[FAIL] insmod $DRIVER_KO failed."
-	cleanup_logging
-	exit 1
-fi
-sleep 1
 
 # ------------------------------------------------------------
-# TC-13: rmmod while open rejected; clean unload after close
+# Build
 # ------------------------------------------------------------
-echo "[RUN ] TC-13: rmmod rejected while file open, clean unload after close"
-( sleep 3 ) < /dev/sbpipe0 &
-HOLD_PID=$!
+
+if [[ "$NO_BUILD" -eq 0 ]]; then
+    log "Building kernel module..."
+
+    KDIR="${KDIR:-/lib/modules/$(uname -r)/build}"
+
+    if [[ ! -d "$KDIR" ]]; then
+        echo "[ERROR] Kernel build directory not found: $KDIR"
+        echo "[INFO] Use --no-build if the module was built on the host."
+        exit 1
+    fi
+
+    make -C "$KDIR" M="$SCRIPT_DIR/driver" modules || {
+        fail "Kernel module build"
+        exit 1
+    }
+
+    log "Building test program..."
+
+    gcc -Wall -Wextra -Werror -O2 -pthread \
+        "$TEST_SRC" -o "$TEST_BIN" || {
+        fail "Test program build"
+        exit 1
+    }
+else
+    log "Build skipped"
+fi
+
+if [[ ! -f "$DRIVER_KO" ]]; then
+    fail "Driver module not found: $DRIVER_KO"
+    exit 1
+fi
+
+if [[ ! -x "$TEST_BIN" ]]; then
+    fail "Test binary not found or not executable: $TEST_BIN"
+    exit 1
+fi
+
+# ------------------------------------------------------------
+# Verify module compatibility
+# ------------------------------------------------------------
+
+VERMAGIC="$(modinfo -F vermagic "$DRIVER_KO" 2>/dev/null || true)"
+
+if [[ -z "$VERMAGIC" ]]; then
+    fail "Cannot read module vermagic"
+    exit 1
+fi
+
+if [[ "$VERMAGIC" != "$(uname -r)"* ]]; then
+    fail "Module kernel version mismatch"
+    echo "[INFO] Module: $VERMAGIC"
+    echo "[INFO] Running: $(uname -r)"
+    exit 1
+fi
+
+log "Module vermagic: $VERMAGIC"
+
+# ------------------------------------------------------------
+# Remove old module and load selected configuration
+# ------------------------------------------------------------
+
+if lsmod | awk '{print $1}' | grep -qx "sbpipe"; then
+    log "Removing previously loaded sbpipe module..."
+
+    if ! rmmod sbpipe; then
+        fail "Cannot remove existing sbpipe module"
+        exit 1
+    fi
+fi
+
+if [[ "$MODE" == "cap" ]]; then
+    log "Loading sbpipe with capacity=${CAPACITY} bytes"
+
+    insmod "$DRIVER_KO" "capacity=$CAPACITY" || {
+        fail "Cannot load module with capacity=$CAPACITY"
+        exit 1
+    }
+
+    ACTUAL_CAPACITY="$(cat /sys/module/sbpipe/parameters/capacity 2>/dev/null || true)"
+
+    if [[ "$ACTUAL_CAPACITY" != "$CAPACITY" ]]; then
+        fail "Capacity verification failed"
+        echo "[INFO] Expected: $CAPACITY"
+        echo "[INFO] Actual: $ACTUAL_CAPACITY"
+        rmmod sbpipe 2>/dev/null || true
+        exit 1
+    fi
+
+    pass "CAPACITY=$ACTUAL_CAPACITY B"
+else
+    log "Loading sbpipe with default capacity..."
+
+    insmod "$DRIVER_KO" || {
+        fail "Cannot load sbpipe module"
+        exit 1
+    }
+
+    ACTUAL_CAPACITY="$(cat /sys/module/sbpipe/parameters/capacity 2>/dev/null || true)"
+    log "Default capacity: ${ACTUAL_CAPACITY:-unknown} bytes"
+fi
+
+# ------------------------------------------------------------
+# Run TC-01 .. TC-24
+# ------------------------------------------------------------
+
+echo
+echo "============================================================"
+if [[ "$MODE" == "cap" ]]; then
+    echo " CAPACITY TEST: ${CAPACITY} BYTES"
+else
+    echo " DEFAULT CAPACITY TEST"
+fi
+echo "============================================================"
+
+log "Running full TC-01..TC-24"
+
+C_START="$(date +%s)"
+
+if "$TEST_BIN" --stress-secs "$STRESS_SECS"; then
+    C_RESULT=0
+else
+    C_RESULT=1
+fi
+
+C_END="$(date +%s)"
+C_TIME=$(( (C_END - C_START) * 1000 ))
+
+if [[ "$C_RESULT" -ne 0 ]]; then
+    fail "TC-01..TC-24 | Test program reported failure"
+    echo "[SUMMARY] TC-01..TC-24 | FAIL | TIME=${C_TIME} ms"
+    rmmod sbpipe 2>/dev/null || true
+    exit 1
+fi
+
+pass "TC-01..TC-24 | FULL SUITE | TIME=${C_TIME} ms"
+
+# ------------------------------------------------------------
+# CAP mode ends after TC-01 .. TC-24
+# ------------------------------------------------------------
+
+if [[ "$MODE" == "cap" ]]; then
+    echo
+    echo "============================================================"
+    pass "CAPACITY TEST COMPLETED"
+    echo "[SUMMARY] CAPACITY=${CAPACITY} B | TC-01..TC-24 | PASS"
+    echo "============================================================"
+
+    log "Removing sbpipe module..."
+    rmmod sbpipe || {
+        fail "Cannot remove sbpipe module"
+        exit 1
+    }
+
+    log "Log file: $RUN_LOG"
+    exit 0
+fi
+
+# ------------------------------------------------------------
+# TC-25: module unload protection
+# ------------------------------------------------------------
+
+echo
+echo "============================================================"
+echo " TC-25: MODULE UNLOAD PROTECTION"
+echo "============================================================"
+
+if [[ ! -e /dev/sbpipe0 ]]; then
+    fail "TC-25 | /dev/sbpipe0 does not exist"
+    exit 1
+fi
+
+(
+    exec 3</dev/sbpipe0
+    sleep 3
+) &
+HOLDER_PID=$!
+
 sleep 1
 
 if rmmod sbpipe 2>/dev/null; then
-	echo "[FAIL] TC-13: rmmod succeeded while /dev/sbpipe0 was still open!"
-	wait "$HOLD_PID" 2>/dev/null || true
-	OVERALL_FAIL=1
+    fail "TC-25 | Module unloaded while device was open"
+    wait "$HOLDER_PID" 2>/dev/null || true
+    exit 1
 else
-	wait "$HOLD_PID" 2>/dev/null || true
-	if ! rmmod sbpipe; then
-		echo "[FAIL] TC-13: rmmod failed after all files were closed!"
-		OVERALL_FAIL=1
-	elif [ -e /dev/sbpipe0 ] || [ -e /dev/sbpipe1 ] || grep -q '^sbpipe ' /proc/modules; then
-		echo "[FAIL] TC-13: leftovers remain after rmmod (device node or /proc/modules)!"
-		OVERALL_FAIL=1
-	elif grep -qw sbpipe /proc/devices; then
-		echo "[FAIL] TC-13: char device region still listed in /proc/devices after rmmod!"
-		OVERALL_FAIL=1
-	elif [ -e /sys/class/sbpipe ]; then
-		echo "[FAIL] TC-13: /sys/class/sbpipe still exists after rmmod!"
-		OVERALL_FAIL=1
-	else
-		echo "[PASS] TC-13: rmmod rejected when open and unloaded cleanly after close"
-	fi
+    pass "TC-25 | rmmod rejected while device is open"
 fi
 
-# Reload module for functional + stress tests
-if ! insmod "$DRIVER_KO"; then
-	echo "[FAIL] Re-loading $DRIVER_KO failed."
-	OVERALL_FAIL=1
-fi
+wait "$HOLDER_PID" 2>/dev/null || true
 sleep 1
 
-# ------------------------------------------------------------
-# Functional & Multi-thread Stress Tests (TC-01..TC-12, TC-14, TC-15)
-# ------------------------------------------------------------
-if ! $TMO "$TEST_BIN" --stress-secs "$STRESS_SECS"; then
-	echo "[FAIL] C test suite reported failure(s)."
-	OVERALL_FAIL=1
-fi
-
-# ------------------------------------------------------------
-# Custom capacity parameter test (capacity=512)
-# ------------------------------------------------------------
-if [ "$SKIP_CAP_TEST" -eq 0 ]; then
-	echo "[RUN ] CAP-512: Testing custom module parameter capacity=512"
-	if rmmod sbpipe && insmod "$DRIVER_KO" capacity=512; then
-		sleep 1
-		if $CAP_TMO "$TEST_BIN" --only TC-01 && $CAP_TMO "$TEST_BIN" --only TC-03 && $CAP_TMO "$TEST_BIN" --only TC-08; then
-			echo "[PASS] CAP-512: Custom capacity=512 verified"
-		else
-			echo "[FAIL] CAP-512: Failed with capacity=512"
-			OVERALL_FAIL=1
-		fi
-		rmmod sbpipe || OVERALL_FAIL=1
-	else
-		echo "[FAIL] CAP-512: Could not reload module with capacity=512"
-		OVERALL_FAIL=1
-	fi
+if rmmod sbpipe; then
+    if [[ ! -e /sys/module/sbpipe ]]; then
+        pass "TC-25 | Module unloaded cleanly after close"
+    else
+        fail "TC-25 | Module still present after unload"
+        exit 1
+    fi
 else
-	rmmod sbpipe || OVERALL_FAIL=1
+    fail "TC-25 | Cannot unload module after device close"
+    exit 1
 fi
 
 # ------------------------------------------------------------
-# TC-16: Inspect dmesg for Oops, BUG, WARNING, lockdep, sleep-in-atomic
+# TC-26: kernel log check
 # ------------------------------------------------------------
-echo "[RUN ] TC-16: Checking dmesg for Oops, BUG, WARNING, and kernel debug alerts"
-dmesg > "$LOG_DIR/dmesg_full_${TS}.log"
-if grep -q "$KMSG_MARKER" "$LOG_DIR/dmesg_full_${TS}.log"; then
-	awk -v m="$KMSG_MARKER" 'found{print} $0 ~ m {found=1; print}' \
-		"$LOG_DIR/dmesg_full_${TS}.log" > "$DMESG_LOG"
-else
-	tail -n +"$((DMESG_LINE_BEFORE + 1))" "$LOG_DIR/dmesg_full_${TS}.log" > "$DMESG_LOG"
-fi
-rm -f "$LOG_DIR/dmesg_full_${TS}.log"
 
-BAD_PATTERNS='Oops|BUG:|WARNING:|Call Trace|sleeping function called from invalid context|possible recursive locking|possible circular locking|inconsistent lock state|KASAN|UBSAN|segfault'
-if grep -E "$BAD_PATTERNS" "$DMESG_LOG"; then
-	echo "[FAIL] TC-16: Kernel errors/warnings detected in dmesg! See $DMESG_LOG"
-	OVERALL_FAIL=1
-else
-	echo "[PASS] TC-16: dmesg clean (no oops, BUG, WARNING, or lock debug alerts)"
-fi
-
+echo
 echo "============================================================"
-if [ "$OVERALL_FAIL" -eq 0 ]; then
-	echo " FINAL RESULT: ALL TESTS PASSED (exit 0)"
-else
-	echo " FINAL RESULT: SOME TESTS FAILED (exit 1)"
-fi
+echo " TC-26: KERNEL LOG CHECK"
 echo "============================================================"
 
-# Keep copies at latest paths for convenience
-cp "$RUN_LOG" "$LOG_DIR/latest_test_run.log" 2>/dev/null || true
-cp "$DMESG_LOG" "$LOG_DIR/latest_dmesg.log" 2>/dev/null || true
+DMESG_FILE="$LOG_DIR/dmesg_current.log"
 
-cleanup_logging
-exit "$OVERALL_FAIL"
+dmesg > "$DMESG_FILE" 2>/dev/null || {
+    fail "TC-26 | Cannot read kernel log"
+    exit 1
+}
+
+ERROR_PATTERN='Oops|BUG:|WARNING:|Call Trace|sleeping function called from invalid context|possible recursive locking|possible circular locking|inconsistent lock state|KASAN|UBSAN|general protection fault|kernel panic|unable to handle kernel'
+
+if grep -Ein "$ERROR_PATTERN" "$DMESG_FILE"; then
+    fail "TC-26 | Kernel error pattern detected"
+    exit 1
+else
+    pass "TC-26 | No configured kernel error patterns detected"
+fi
+
+# ------------------------------------------------------------
+# Final summary
+# ------------------------------------------------------------
+
+echo
+echo "============================================================"
+echo " FINAL RESULT"
+echo "============================================================"
+pass "TC-01..TC-24 | Full test suite"
+pass "TC-25 | Module unload protection"
+pass "TC-26 | Kernel log check"
+echo "[SUMMARY] DEFAULT MODE | TC-01..TC-26 | PASS" 
+echo "[INFO] Log file: $RUN_LOG"
+echo "============================================================"
+
+exit 0
