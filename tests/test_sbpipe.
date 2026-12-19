@@ -1,6 +1,0 @@
-
-    if (fd < 0)
-        return -1;
-
-    if (read(fd, &b, 0) != 0)
-k
