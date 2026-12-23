@@ -1,0 +1,72 @@
+============================================================
+ SBPIPE - SYNCHRONIZATION BUG DEMONSTRATION
+============================================================
+Tue Dec 22 15:09:31 UTC 2026
+Linux sbpipe-arm64 7.0.0 #1 SMP PREEMPT Wed Dec 16 14:50:04 UTC 2026 aarch64 GNU/Linux
+
+Stress duration : 5s
+TC timeout      : 8s
+Build mode      : PREBUILT
+
+============================================================
+ [1] BUG_MODE=nolock - Missing mutex protection
+============================================================
+[BUILD] Using prebuilt nolock module
+[LOAD] sbpipe_nolock.ko
+
+[RUN ] TC-08 - Concurrent atomic write integrity
+[FAIL] TC-08 (407 ms)
+[TC-08] write() <= 64 bytes is atomic (waits for fit, never interleaves)
+FAIL
+
+[RUN ] TC-14 - Multi-thread stress
+[FAIL] TC-14 (1197 ms)
+[TC-14] 4-writer + 4-reader stress test with self-verifying packets
+  [INFO] Running 4-writer + 4-reader stress test on /dev/sbpipe0 for 5 seconds...
+  [ERR] stress R3 corrupted/mixed packet (magic=0x53425050 wid=0)
+  [ERR] stress R0 corrupted/mixed packet (magic=0x41414141 wid=1094795585)
+  [ERR] W0 mismatch: wrote=113 read=65 xor(w=0xace874decb4f03b3,r=0x7112584bc65fce07) sum(w=0x30becf8e6a0b5683,r=0x1fe320a32b827a57)
+  [ERR] W1 mismatch: wrote=103 read=61 xor(w=0x15fdb7384e382ae6,r=0xad3fad0be40f7fb9) sum(w=0x5b459660fd32118e,r=0xfe558339fba45c77)
+  [ERR] W2 mismatch: wrote=72 read=45 xor(w=0x88ddac0170d1fc86,r=0x507482f6701a4f3a) sum(w=0x9641e5ef6c59441e,r=0xa4a228f74f481462)
+  [ERR] W3 mismatch: wrote=27 read=8 xor(w=0x366231984cc7e65b,r=0x6070826a7047ef27) sum(w=0x4ebfd4b7f6d32c5d,r=0xf0eccaf02bcf4e61)
+  Duration       : 5 seconds
+  Writers/Readers: 4/4
+  Packet size    : 32 bytes
+  Packets written: 315
+FAIL
+
+============================================================
+ [2] BUG_MODE=sleep_lock - Sleeping while holding mutex
+============================================================
+[BUILD] Using prebuilt sleep_lock module
+[LOAD] sbpipe_sleep_lock.ko
+
+[RUN ] TC-04 - Blocking reader
+[TIMEOUT] TC-04 (8114 ms)
+TIMEOUT
+
+[RUN ] TC-07 - Blocking writer
+[TIMEOUT] TC-07 (8116 ms)
+[TC-07] Blocking write() on full buffer sleeps until reader frees space
+TIMEOUT
+
+[CLEANUP] Removing buggy module
+[PASS] Module unloaded.
+
+============================================================
+ SUMMARY
+============================================================
+NOLOCK - Missing mutex
+  TC-08 : FAIL (1)
+  TC-14 : FAIL (1)
+
+SLEEP_LOCK - Sleeping while holding mutex
+  TC-04 : FAIL (124)
+  TC-07 : FAIL (124)
+
+Total failed tests : 4
+Log directory      : /mnt/host/logs
+Main log           : /mnt/host/logs/buggy_demo.log
+
+[IMPORTANT] Reboot QEMU before the final clean test run.
+============================================================

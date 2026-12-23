@@ -1,0 +1,182 @@
+============================================================
+ SBPIPE - CAPACITY TEST SUITE
+============================================================
+Date     : Tue Dec 22 12:47:42 UTC 2026
+Kernel   : Linux sbpipe-arm64 7.0.0 #1 SMP PREEMPT Wed Dec 16 14:50:04 UTC 2026 aarch64 GNU/Linux
+CPUs     : 4
+Arch     : aarch64
+Capacity : 16 bytes
+Stress   : 65s
+Log file : /mnt/host/logs/capacity_test_16_20261222_124741.log
+Dmesg    : /mnt/host/logs/capacity_dmesg_16_20261222_124741.log
+============================================================
+[INFO] Loading /mnt/host/driver/sbpipe.ko (capacity=16)...
+[INFO] Module loaded with capacity=16.
+
+[TC-13] Module reference count and safe unload
+  rmmod while device is open: refused as expected
+  rmmod after file close: successful
+  Device nodes: removed
+  /proc/modules entry: absent
+  /proc/devices registration: absent
+  /sys/class/sbpipe: absent
+  [PASS] TC-13 (3526 ms)
+
+[INFO] Loading sbpipe again with capacity=16...
+
+[INFO] Running C tests: TC-01..TC-12, TC-14, TC-15
+[INFO] Test capacity: 16 bytes
+
+[TC-01] Device nodes /dev/sbpipe0 & /dev/sbpipe1 isolation and capacity
+  [ERR] write isolation: Resource temporarily unavailable
+[FAIL] TC-01 (9 ms)
+
+[TC-02] stream_open() -> lseek()/pread()/pwrite() return ESPIPE
+  lseek(SEEK_SET): ret=-1, errno=ESPIPE (29)
+  lseek(SEEK_CUR): ret=-1, errno=ESPIPE (29)
+  lseek(SEEK_END): ret=-1, errno=ESPIPE (29)
+  pread()		 : ret=-1, errno=ESPIPE (29)
+  pwrite()		: ret=-1, errno=ESPIPE (29)
+[PASS] TC-02 (2 ms)
+
+[TC-03] read() FIFO ordering, partial drain, and ring-buffer wrap-around
+  FIFO order	 : 16 bytes written; reads returned 5 + 11 bytes in order
+  Ring wraparound: step1=16, drained=8, wrapped write=8 bytes; data matched
+[PASS] TC-03 (8 ms)
+
+[TC-04] Blocking read() on empty buffer sleeps and wakes on write()
+  Reader blocked : YES
+  Wait time      : 230 ms
+  Writer data    : WAKEUP_DATA
+  Reader received: 11 bytes - MATCH
+[PASS] TC-04 (234 ms)
+
+[TC-05] read() on empty buffer with no writers open returns 0 (EOF)
+  No-writer EOF  : blocking read=0, nonblocking read=0
+  Last writer	: close woke reader; read=0
+  Buffered EOF   : read 4 bytes "TAIL" then read=0
+[PASS] TC-05 (193 ms)
+
+[TC-06] write() with free space stores max possible bytes and returns count
+  Capacity	   : 16 bytes
+  Prefill		: 4 bytes; free space=12 bytes
+  Requested	  : 524 bytes; write() returned 12 bytes
+  Readback	   : 16 bytes; contents matched
+[PASS] TC-06 (5 ms)
+
+[TC-07] Blocking write() on full buffer sleeps until reader frees space
+  Initial buffer : FULL (16 bytes)
+  Writer blocked : YES
+  Wait time      : 230 ms
+  Reader drained : 16 bytes
+  Writer resumed : YES
+  Write result   : 16 bytes - MATCH
+[PASS] TC-07 (237 ms)
+
+[TC-08] write() <= 64 bytes is atomic (waits for fit, never interleaves)
+  [ERR] capacity 16 < 64 for TC-08
+[FAIL] TC-08 (0 ms)
+
+[TC-09] O_NONBLOCK read()/write() return EAGAIN when would block
+  Empty read	: ret=-1, errno=EAGAIN (11)
+  Full write 1B : ret=-1, errno=EAGAIN (11)
+  Full write 16B: ret=-1, errno=EAGAIN (11)
+[PASS] TC-09 (6 ms)
+
+[TC-10] Signal interrupts sleeping read()/write() (-ERESTARTSYS -> EINTR)
+  Blocking read : ret=-1, errno=EINTR (4); SIGUSR1 handler invoked
+  Blocking write: ret=-1, errno=EINTR (4); SIGUSR1 handler invoked
+  Signal handler: invoked for both interrupted operations
+[PASS] TC-10 (335 ms)
+
+[TC-11] Invalid user pointer returns EFAULT and leaves buffer unchanged
+  [ERR] write(NULL) expected EFAULT, got errno=11
+[FAIL] TC-11 (8 ms)
+
+[TC-12] poll() readiness across empty, partial, full, blocking, and EOF
+  Empty buffer	: POLLIN=0, POLLOUT=1
+  Partial buffer  : POLLIN=1, POLLOUT=1
+  Full buffer	 : POLLIN=1, POLLOUT=0
+  After drain	 : POLLIN=0, POLLOUT=1
+  Write wakeup	: poll returned 1 with POLLIN
+  Writer closed   : poll returned 1 with POLLHUP
+[PASS] TC-12 (314 ms)
+
+[TC-14] 4-writer + 4-reader stress test with self-verifying packets
+  [INFO] Running 4-writer + 4-reader stress test on /dev/sbpipe0 for 65 seconds...
+  [ERR] stress R3 short read 16 (expected 32)
+  [ERR] stress W0 partial atomic write 16
+  [ERR] stress R2 short read 16 (expected 32)
+  [ERR] stress W2 partial atomic write 16
+  [ERR] stress R1 short read 16 (expected 32)
+  [ERR] stress W1 partial atomic write 16
+  [ERR] stress W3 partial atomic write 16
+  [ERR] stress R0 short read 16 (expected 32)
+  [ERR] W0 wrote 0 packets
+  [ERR] W1 wrote 0 packets
+  [ERR] W2 wrote 0 packets
+  [ERR] W3 wrote 0 packets
+  Duration       : 65 seconds
+  Writers/Readers: 4/4
+  Packet size    : 32 bytes
+  Packets written: 0
+  Packets read   : 0
+  Bytes written  : 0
+  Bytes read     : 0
+  Integrity      : FAILED
+[FAIL] TC-14 (1040 ms)
+
+[TC-15] Concurrent mixed-size (> 64B) byte-accounting on /dev/sbpipe1
+  Duration       : 3 seconds
+  Writers/Readers: 2/2
+  Packet sizes   : 17, 199, 513, 1500 bytes
+  Bytes written  : 361098
+  Bytes read     : 361098
+  Data integrity : MATCH
+[PASS] TC-15 (3020 ms)
+[FAIL] C test suite reported failure(s).
+
+[INFO] Unloading sbpipe module after functional tests...
+  Module unload: successful
+
+[TC-16] Kernel warning and error scan
+  Oops       : 0
+  BUG        : 0
+  WARNING    : 0
+  Call Trace : 0
+  lockdep    : 0
+  KASAN      : 0
+  UBSAN      : 0
+  segfault   : 0
+  [PASS] TC-16: no matching kernel errors or warnings
+  [PASS] TC-16 (1008 ms)
+
+============================================================
+ CAPACITY TEST SUMMARY
+============================================================
+Capacity : 16 bytes
+
+TC     RESULT  TIME
+TC-01  FAIL   9 ms
+TC-02  PASS   2 ms
+TC-03  PASS   8 ms
+TC-04  PASS   234 ms
+TC-05  PASS   193 ms
+TC-06  PASS   5 ms
+TC-07  PASS   237 ms
+TC-08  FAIL   0 ms
+TC-09  PASS   6 ms
+TC-10  PASS   335 ms
+TC-11  FAIL   8 ms
+TC-12  PASS   314 ms
+TC-14  FAIL   1040 ms
+TC-15  PASS   3020 ms
+TC-13  PASS   3526 ms
+TC-16  PASS   1008 ms
+------------------------------------------------------------
+ Passed tests : 12
+ Failed tests : 4
+ Total tests  : 16
+ FINAL RESULT : SOME TESTS FAILED
+ EXIT CODE    : 1
+============================================================

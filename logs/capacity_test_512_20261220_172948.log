@@ -1,0 +1,57 @@
+============================================================
+ sbpipe Full Capacity Test Suite
+============================================================
+Date       : Sun Dec 20 17:29:48 UTC 2026
+Kernel     : Linux sbpipe-arm64 7.0.0 #1 SMP PREEMPT Wed Dec 16 14:50:04 UTC 2026 aarch64 GNU/Linux
+Architecture: aarch64
+Capacity   : 512 bytes
+Stress     : 5s
+Log file   : /mnt/host/logs/capacity_test_512_20261220_172948.log
+============================================================
+[INFO] Loading sbpipe with capacity=512...
+[INFO] Module loaded.
+[INFO] Running complete C test suite...
+=== sbpipe C test suite (capacity=512 bytes, stress=5s) ===
+[RUN ] TC-01: Device nodes /dev/sbpipe0 & /dev/sbpipe1 isolation and capacity
+[PASS] TC-01 (38 ms)
+[RUN ] TC-02: stream_open() -> lseek()/pread()/pwrite() return ESPIPE
+[PASS] TC-02 (1 ms)
+[RUN ] TC-03: read() FIFO ordering, partial drain, and ring-buffer wrap-around
+[PASS] TC-03 (2 ms)
+[RUN ] TC-04: Blocking read() on empty buffer sleeps and wakes on write()
+[PASS] TC-04 (239 ms)
+[RUN ] TC-05: read() on empty buffer with no writers open returns 0 (EOF)
+[PASS] TC-05 (193 ms)
+[RUN ] TC-06: write() with free space stores max possible bytes and returns count
+[PASS] TC-06 (2 ms)
+[RUN ] TC-07: Blocking write() on full buffer sleeps until reader frees space
+[PASS] TC-07 (234 ms)
+[RUN ] TC-08: write() <= 64 bytes is atomic (waits for fit, never interleaves)
+[PASS] TC-08 (504 ms)
+[RUN ] TC-09: O_NONBLOCK read()/write() return EAGAIN when would block
+[PASS] TC-09 (2 ms)
+[RUN ] TC-10: Signal interrupts sleeping read()/write() (-ERESTARTSYS -> EINTR)
+[PASS] TC-10 (347 ms)
+[RUN ] TC-11: Invalid user pointer returns EFAULT and leaves buffer unchanged
+[PASS] TC-11 (5 ms)
+[RUN ] TC-12: poll() readiness across empty, partial, full, blocking, and EOF
+[PASS] TC-12 (318 ms)
+[RUN ] TC-14: 4-writer + 4-reader stress test with self-verifying packets
+  [INFO] Running 4-writer + 4-reader stress test on /dev/sbpipe0 for 5 seconds...
+  [INFO] ... elapsed 5/5 s
+  [INFO] Stress summary: written=94183 pkts (3013856 bytes), read=94183 pkts (3013856 bytes)
+[PASS] TC-14 (5046 ms)
+[RUN ] TC-15: Concurrent mixed-size (> 64B) byte-accounting on /dev/sbpipe1
+  [INFO] sbpipe1 mixed-size transfer verified: 8629188 bytes
+[PASS] TC-15 (3017 ms)
+=== Summary: 14/14 passed, 0 failed ===
+[PASS] Complete C test suite at capacity=512.
+[INFO] Unloading sbpipe module...
+[INFO] Inspecting kernel messages...
+[PASS] No matching kernel errors or warnings detected.
+============================================================
+ CAPACITY TEST RESULT: ALL TESTS PASSED
+============================================================
+Capacity : 512 bytes
+Test log : /mnt/host/logs/capacity_test_512_20261220_172948.log
+Dmesg log: /mnt/host/logs/capacity_dmesg_512_20261220_172948.log

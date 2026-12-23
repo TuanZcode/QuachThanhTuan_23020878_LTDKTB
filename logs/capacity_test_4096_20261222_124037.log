@@ -1,0 +1,186 @@
+============================================================
+ SBPIPE - CAPACITY TEST SUITE
+============================================================
+Date     : Tue Dec 22 12:40:37 UTC 2026
+Kernel   : Linux sbpipe-arm64 7.0.0 #1 SMP PREEMPT Wed Dec 16 14:50:04 UTC 2026 aarch64 GNU/Linux
+CPUs     : 4
+Arch     : aarch64
+Capacity : 4096 bytes
+Stress   : 5s
+Log file : /mnt/host/logs/capacity_test_4096_20261222_124037.log
+Dmesg    : /mnt/host/logs/capacity_dmesg_4096_20261222_124037.log
+============================================================
+[INFO] Loading /mnt/host/driver/sbpipe.ko (capacity=4096)...
+[INFO] Module loaded with capacity=4096.
+
+[TC-13] Module reference count and safe unload
+  rmmod while device is open: refused as expected
+  rmmod after file close: successful
+  Device nodes: removed
+  /proc/modules entry: absent
+  /proc/devices registration: absent
+  /sys/class/sbpipe: absent
+  [PASS] TC-13 (3537 ms)
+
+[INFO] Loading sbpipe again with capacity=4096...
+
+[INFO] Running C tests: TC-01..TC-12, TC-14, TC-15
+[INFO] Test capacity: 4096 bytes
+
+[TC-01] Device nodes /dev/sbpipe0 & /dev/sbpipe1 isolation and capacity
+  Device 0       : OPEN OK
+  Device 1       : OPEN OK
+  Write device 0 : 21 bytes
+  Read device 0  : 21 bytes - MATCH
+  Write device 1 : 28 bytes
+  Read device 1  : 28 bytes - MATCH
+  Isolation      : VERIFIED
+  Capacity       : wrote 4096 bytes; expected 4096 bytes; next write returned EAGAIN
+[PASS] TC-01 (246 ms)
+
+[TC-02] stream_open() -> lseek()/pread()/pwrite() return ESPIPE
+  lseek(SEEK_SET): ret=-1, errno=ESPIPE (29)
+  lseek(SEEK_CUR): ret=-1, errno=ESPIPE (29)
+  lseek(SEEK_END): ret=-1, errno=ESPIPE (29)
+  pread()		 : ret=-1, errno=ESPIPE (29)
+  pwrite()		: ret=-1, errno=ESPIPE (29)
+[PASS] TC-02 (2 ms)
+
+[TC-03] read() FIFO ordering, partial drain, and ring-buffer wrap-around
+  FIFO order	 : 16 bytes written; reads returned 5 + 11 bytes in order
+  Ring wraparound: step1=4064, drained=2032, wrapped write=2032 bytes; data matched
+[PASS] TC-03 (9 ms)
+
+[TC-04] Blocking read() on empty buffer sleeps and wakes on write()
+  Reader blocked : YES
+  Wait time      : 238 ms
+  Writer data    : WAKEUP_DATA
+  Reader received: 11 bytes - MATCH
+[PASS] TC-04 (240 ms)
+
+[TC-05] read() on empty buffer with no writers open returns 0 (EOF)
+  No-writer EOF  : blocking read=0, nonblocking read=0
+  Last writer	: close woke reader; read=0
+  Buffered EOF   : read 4 bytes "TAIL" then read=0
+[PASS] TC-05 (197 ms)
+
+[TC-06] write() with free space stores max possible bytes and returns count
+  Capacity	   : 4096 bytes
+  Prefill		: 100 bytes; free space=3996 bytes
+  Requested	  : 4508 bytes; write() returned 3996 bytes
+  Readback	   : 4096 bytes; contents matched
+[PASS] TC-06 (4 ms)
+
+[TC-07] Blocking write() on full buffer sleeps until reader frees space
+  Initial buffer : FULL (4096 bytes)
+  Writer blocked : YES
+  Wait time      : 226 ms
+  Reader drained : 4096 bytes
+  Writer resumed : YES
+  Write result   : 128 bytes - MATCH
+[PASS] TC-07 (233 ms)
+
+[TC-08] write() <= 64 bytes is atomic (waits for fit, never interleaves)
+  O_NONBLOCK    : 64-byte request with 30 bytes free -> ret=-1, errno=EAGAIN (11)
+  Blocking write: 64-byte request resumed after 34 bytes were read; ret=64
+  Concurrency   : 4 writers x 500 packets = 2000 packets; each packet 64 bytes
+  Integrity     : magic, checksum, payload and per-writer sequence matched
+[PASS] TC-08 (497 ms)
+
+[TC-09] O_NONBLOCK read()/write() return EAGAIN when would block
+  Empty read	: ret=-1, errno=EAGAIN (11)
+  Full write 1B : ret=-1, errno=EAGAIN (11)
+  Full write 16B: ret=-1, errno=EAGAIN (11)
+[PASS] TC-09 (5 ms)
+
+[TC-10] Signal interrupts sleeping read()/write() (-ERESTARTSYS -> EINTR)
+  Blocking read : ret=-1, errno=EINTR (4); SIGUSR1 handler invoked
+  Blocking write: ret=-1, errno=EINTR (4); SIGUSR1 handler invoked
+  Signal handler: invoked for both interrupted operations
+[PASS] TC-10 (350 ms)
+
+[TC-11] Invalid user pointer returns EFAULT and leaves buffer unchanged
+  read(NULL)	  : ret=-1, errno=EFAULT (14)
+  read(PROT_NONE) : ret=-1, errno=EFAULT (14)
+  read(straddle)  : ret=-1, errno=EFAULT (14)
+  write(NULL)	 : ret=-1, errno=EFAULT (14)
+  write(PROT_NONE): ret=-1, errno=EFAULT (14)
+  write(straddle) : ret=-1, errno=EFAULT (14)
+  Buffer state	: 16-byte sentinel preserved; no extra data (EAGAIN=11)
+[PASS] TC-11 (11 ms)
+
+[TC-12] poll() readiness across empty, partial, full, blocking, and EOF
+  Empty buffer	: POLLIN=0, POLLOUT=1
+  Partial buffer  : POLLIN=1, POLLOUT=1
+  Full buffer	 : POLLIN=1, POLLOUT=0
+  After drain	 : POLLIN=0, POLLOUT=1
+  Write wakeup	: poll returned 1 with POLLIN
+  Writer closed   : poll returned 1 with POLLHUP
+[PASS] TC-12 (321 ms)
+
+[TC-14] 4-writer + 4-reader stress test with self-verifying packets
+  [INFO] Running 4-writer + 4-reader stress test on /dev/sbpipe0 for 5 seconds...
+  [INFO] ... elapsed 5/5 s
+  Duration       : 5 seconds
+  Writers/Readers: 4/4
+  Packet size    : 32 bytes
+  Packets written: 111382
+  Packets read   : 111382
+  Bytes written  : 3564224
+  Bytes read     : 3564224
+  Integrity      : MATCH
+[PASS] TC-14 (5051 ms)
+
+[TC-15] Concurrent mixed-size (> 64B) byte-accounting on /dev/sbpipe1
+  Duration       : 3 seconds
+  Writers/Readers: 2/2
+  Packet sizes   : 17, 199, 513, 1500 bytes
+  Bytes written  : 29347959
+  Bytes read     : 29347959
+  Data integrity : MATCH
+[PASS] TC-15 (3019 ms)
+
+[INFO] Unloading sbpipe module after functional tests...
+  Module unload: successful
+
+[TC-16] Kernel warning and error scan
+  Oops       : 0
+  BUG        : 0
+  WARNING    : 0
+  Call Trace : 0
+  lockdep    : 0
+  KASAN      : 0
+  UBSAN      : 0
+  segfault   : 0
+  [PASS] TC-16: no matching kernel errors or warnings
+  [PASS] TC-16 (1033 ms)
+
+============================================================
+ CAPACITY TEST SUMMARY
+============================================================
+Capacity : 4096 bytes
+
+TC     RESULT  TIME
+TC-01  PASS   246 ms
+TC-02  PASS   2 ms
+TC-03  PASS   9 ms
+TC-04  PASS   240 ms
+TC-05  PASS   197 ms
+TC-06  PASS   4 ms
+TC-07  PASS   233 ms
+TC-08  PASS   497 ms
+TC-09  PASS   5 ms
+TC-10  PASS   350 ms
+TC-11  PASS   11 ms
+TC-12  PASS   321 ms
+TC-14  PASS   5051 ms
+TC-15  PASS   3019 ms
+TC-13  PASS   3537 ms
+TC-16  PASS   1033 ms
+------------------------------------------------------------
+ Passed tests : 16
+ Failed tests : 0
+ Total tests  : 16
+ FINAL RESULT : ALL TESTS PASSED
+ EXIT CODE    : 0
+============================================================
